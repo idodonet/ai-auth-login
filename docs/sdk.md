@@ -111,6 +111,37 @@ countdowns. `getStats()` counts upstream SDK request attempts, including SDK ret
 resource operations such as video retrieval/download;
 account, quota, and model discovery requests are excluded.
 
+## Automatic stream recovery
+
+Existing streaming Chat Completions and Responses calls recover interrupted text
+output automatically on every provider's SDK transport. No application helper or
+retry loop is required. If the upstream closes without a completion marker, the
+package keeps delivered text, waits briefly, and sends a new request containing
+the original input, partial assistant answer and a continuation instruction.
+Responses output is combined into one event timeline and final response. After
+recovery, the final Responses ID belongs to the last upstream request; retrieving
+that ID returns its individual output, rather than the combined local output.
+
+The default budget is three additional requests, with one-, two-, and four-second delays.
+Set `createSDK({ streamRetries: 0 })` to disable recovery, or supply another
+nonnegative integer to change the budget. OpenAI SDK `maxRetries` still governs
+HTTP failures before a streaming response; `streamRetries` governs interrupted
+response bodies. Continuation attempts count as upstream SDK requests.
+
+Normal completion, output-token limits, safety stops and explicit upstream errors
+remain visible and are not treated as missing completion markers. Aborting the
+request, ending iteration, closing the session or changing accounts stops recovery.
+Tool calls, tool history, structured JSON output, background/conversation-managed
+Responses and generated audio/images are not automatically continued. Native HTTP routes and WebSockets retain their own
+protocol behavior.
+
+Continuation creates a new generation; it cannot resume a server's hidden state
+or guarantee exact wording, no repetition, or valid syntax across the join. It
+resends the original input, including attached audio, and consumes additional
+quota. Do not stack an unbounded application retry loop on top of it. If every
+attempt is interrupted, iteration throws while text already delivered remains
+available to the caller.
+
 ## AI Studio browser relay
 
 ```ts

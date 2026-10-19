@@ -215,6 +215,11 @@ test("SDK reads chat and Responses SSE and close cancels an active body", async 
               object: "chat.completion.chunk",
               choices: [{ index: 0, delta: { content: "Hello" }, finish_reason: null }],
             },
+            {
+              id: "chat_fixture",
+              object: "chat.completion.chunk",
+              choices: [{ index: 0, delta: {}, finish_reason: "stop" }],
+            },
           ]);
     },
     async () => {

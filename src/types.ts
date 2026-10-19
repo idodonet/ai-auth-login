@@ -21,7 +21,10 @@ export type SavedState = string;
 export type SDKOptions = Omit<
   ClientOptions,
   "apiKey" | "adminAPIKey" | "baseURL" | "provider" | "dataResidency" | "workloadIdentity"
->;
+> & {
+  /** Additional requests after an unexpectedly interrupted text stream. Default: 3; 0 disables. */
+  streamRetries?: number;
+};
 export type ErrorCode =
   | "invalid-state"
   | "unsupported-state-version"

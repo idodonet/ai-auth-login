@@ -151,6 +151,7 @@ export function ownResponse(
   }
   const reader = response.body.getReader();
   let ended = false;
+  let cancelled = false;
   const end = () => {
     if (!ended) {
       ended = true;
@@ -171,6 +172,7 @@ export function ownResponse(
       async pull(controller) {
         try {
           const chunk = await reader.read();
+          if (cancelled) return;
           if (signal.aborted) {
             throw signal.reason;
           }
@@ -181,12 +183,14 @@ export function ownResponse(
             controller.enqueue(chunk.value);
           }
         } catch (error) {
+          if (cancelled) return;
           failed();
           end();
           controller.error(error);
         }
       },
       async cancel(reason) {
+        cancelled = true;
         end();
         await reader.cancel(reason);
       },

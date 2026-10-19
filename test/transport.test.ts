@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { countedFetch } from "../src/transport.js";
+import { countedFetch, ownResponse } from "../src/transport.js";
 import { normalizeResponsesResponse } from "../src/protocols/responses.js";
 
 const stats = () => ({ startedAt: new Date().toISOString(), requestsSent: 0, requestsFailed: 0 });
@@ -98,4 +98,28 @@ test("successful stream and aborted stream ownership", async () => {
   controller.abort();
   await response.body!.cancel();
   assert.equal(s.requestsFailed, 1);
+});
+
+test("cancelling an owned response during a pending read is not a provider failure", async () => {
+  let failures = 0,
+    finished = 0;
+  const source = new Response(
+    new ReadableStream<Uint8Array>({ pull: () => new Promise<void>(() => {}) }),
+  );
+  const response = ownResponse(
+    source,
+    () => {
+      finished++;
+    },
+    new AbortController().signal,
+    () => {
+      failures++;
+    },
+  );
+  const reader = response.body!.getReader();
+  const pending = reader.read();
+  await reader.cancel();
+  assert.equal((await pending).done, true);
+  assert.equal(finished, 1);
+  assert.equal(failures, 0);
 });

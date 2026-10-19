@@ -105,6 +105,13 @@ cookies never become exported package state. A restored relay state requires
 starting/reconnecting the relay and browser; state alone is not a persistent
 Google browser login.
 
+SDK text streaming has automatic recovery for unexpectedly interrupted Chat and
+Responses bodies, shared by all provider adapters. It makes at most three additional
+continuation requests by default. Tool/structured/media output, explicit errors,
+normal token-limit stops, native HTTP routes and WebSockets are excluded. Recovery
+is a new generation with partial-answer context, not exact transport resumption;
+wording may repeat or change. See [stream recovery](sdk.md#automatic-stream-recovery).
+
 ## Evidence levels
 
 Local checks cover typed declarations, fixture-based auth and protocol behavior,

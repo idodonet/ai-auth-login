@@ -1,5 +1,6 @@
 import type WebSocket from "ws";
 import OpenAI from "openai";
+import { recoverStream } from "./stream-recovery.js";
 import { responsesToChat } from "./protocols/responses.js";
 import { fail, ok } from "./result.js";
 import { decodeState, encodeState } from "./state.js";
@@ -519,6 +520,11 @@ export class ProviderSession {
   }
 
   async createSDK(options: SDKOptions = {}): Promise<Result<OpenAI>> {
+    if (
+      options.streamRetries !== undefined &&
+      (!Number.isSafeInteger(options.streamRetries) || options.streamRetries < 0)
+    )
+      return fail("invalid-state", "streamRetries must be a nonnegative integer.");
     const network = options.fetch ?? this.network;
     const auth = await this.checkCredentials(network);
     if (!auth.ok) {
@@ -536,131 +542,146 @@ export class ProviderSession {
       "provider",
       "dataResidency",
       "workloadIdentity",
+      "streamRetries",
     ]) {
       delete managed[key];
     }
+    const dispatch = async (request: Request): Promise<Response> => {
+      const stale = this.stale(generation);
+      if (stale) {
+        return errorResponse(stale.error, 401);
+      }
+      const url = new URL(request.url);
+      if (url.origin !== "https://provider-session.invalid") {
+        return errorResponse(
+          {
+            code: "unsupported",
+            message: "SDK URL overrides are not supported.",
+            retryable: false,
+          },
+          400,
+        );
+      }
+      const auth = await this.checkCredentials(network, { validate: false });
+      const changed = this.stale(generation);
+      if (changed) {
+        return errorResponse(changed.error, 401);
+      }
+      if (!auth.ok) {
+        return errorResponse(auth.error);
+      }
+      if (!auth.value.valid || !this.state) {
+        return errorResponse(
+          {
+            code: "auth-required",
+            message: "Authenticate this session first.",
+            retryable: false,
+          },
+          401,
+        );
+      }
+      const state = structuredClone(this.state);
+      const adapter = this.getAdapter(state.provider)!;
+      const operation = this.context(network, request.signal);
+      try {
+        if (request.method === "GET" && /^\/v1\/models(?:\/[^/]+)?\/?$/.test(url.pathname)) {
+          const models = await this.safe(
+            () => adapter.listModels(state, operation.context),
+            operation.context.signal,
+          );
+          const changed = this.stale(generation);
+          operation.finish();
+          if (changed) {
+            return errorResponse(changed.error, 401);
+          }
+          if (!models.ok) {
+            return errorResponse(models.error);
+          }
+          const id = url.pathname.replace(/^\/v1\/models\/?/, "");
+          if (id) {
+            const model = models.value.find((model) => model.id === decodeURIComponent(id));
+            return model
+              ? Response.json(model)
+              : errorResponse(
+                  { code: "unsupported", message: "Model was not found.", retryable: false },
+                  404,
+                );
+          }
+          return Response.json({ object: "list", data: models.value });
+        }
+        const headers = new Headers(request.headers);
+        for (const key of [
+          "authorization",
+          "x-api-key",
+          "api-key",
+          "x-goog-api-key",
+          "host",
+          "cookie",
+        ]) {
+          headers.delete(key);
+        }
+        const cleaned = new Request(request, { headers });
+        const attemptFetch = countedFetch(network, this.stats);
+        const retryRequest = cleaned.clone();
+        let response = await adapter.execute(cleaned, state, {
+          ...operation.context,
+          fetch: attemptFetch,
+        });
+        if (response.status === 401) {
+          attemptFetch.markFailure();
+          const refreshed = await this.checkCredentials(network, {
+            validate: false,
+            forceRefresh: true,
+          });
+          if (
+            refreshed.ok &&
+            refreshed.value.valid &&
+            this.state &&
+            JSON.stringify(this.state.credentials) !== JSON.stringify(state.credentials) &&
+            !this.stale(generation)
+          ) {
+            await response.body?.cancel();
+            response = await adapter.execute(retryRequest, structuredClone(this.state), {
+              ...operation.context,
+              fetch: attemptFetch,
+            });
+          }
+        }
+        if (!response.ok) {
+          attemptFetch.markFailure();
+        }
+        const changed = this.stale(generation);
+        if (changed) {
+          await response.body?.cancel();
+          operation.finish();
+          return errorResponse(changed.error, 401);
+        }
+        return ownResponse(
+          response,
+          operation.finish,
+          operation.context.signal,
+          attemptFetch.markFailure,
+        );
+      } catch (error) {
+        operation.finish();
+        throw error;
+      }
+    };
     return ok(
       new OpenAI({
         ...managed,
         apiKey: "internally-managed",
         baseURL: "https://provider-session.invalid/v1",
         fetch: async (input, init) => {
-          const stale = this.stale(generation);
-          if (stale) {
-            return errorResponse(stale.error, 401);
-          }
-          const request = new Request(input, init);
-          const url = new URL(request.url);
-          if (url.origin !== "https://provider-session.invalid") {
-            return errorResponse(
-              {
-                code: "unsupported",
-                message: "SDK URL overrides are not supported.",
-                retryable: false,
-              },
-              400,
-            );
-          }
-          const auth = await this.checkCredentials(network, { validate: false });
-          const changed = this.stale(generation);
-          if (changed) {
-            return errorResponse(changed.error, 401);
-          }
-          if (!auth.ok) {
-            return errorResponse(auth.error);
-          }
-          if (!auth.value.valid || !this.state) {
-            return errorResponse(
-              {
-                code: "auth-required",
-                message: "Authenticate this session first.",
-                retryable: false,
-              },
-              401,
-            );
-          }
-          const state = structuredClone(this.state);
-          const adapter = this.getAdapter(state.provider)!;
-          const operation = this.context(network, request.signal);
+          const source = new Request(input, init);
+          const operation = this.context(network, source.signal);
           try {
-            if (request.method === "GET" && /^\/v1\/models(?:\/[^/]+)?\/?$/.test(url.pathname)) {
-              const models = await this.safe(
-                () => adapter.listModels(state, operation.context),
-                operation.context.signal,
-              );
-              const changed = this.stale(generation);
-              operation.finish();
-              if (changed) {
-                return errorResponse(changed.error, 401);
-              }
-              if (!models.ok) {
-                return errorResponse(models.error);
-              }
-              const id = url.pathname.replace(/^\/v1\/models\/?/, "");
-              if (id) {
-                const model = models.value.find((model) => model.id === decodeURIComponent(id));
-                return model
-                  ? Response.json(model)
-                  : errorResponse(
-                      { code: "unsupported", message: "Model was not found.", retryable: false },
-                      404,
-                    );
-              }
-              return Response.json({ object: "list", data: models.value });
-            }
-            const headers = new Headers(request.headers);
-            for (const key of [
-              "authorization",
-              "x-api-key",
-              "api-key",
-              "x-goog-api-key",
-              "host",
-              "cookie",
-            ]) {
-              headers.delete(key);
-            }
-            const cleaned = new Request(request, { headers });
-            const attemptFetch = countedFetch(network, this.stats);
-            const retryRequest = cleaned.clone();
-            let response = await adapter.execute(cleaned, state, {
-              ...operation.context,
-              fetch: attemptFetch,
-            });
-            if (response.status === 401) {
-              attemptFetch.markFailure();
-              const refreshed = await this.checkCredentials(network, {
-                validate: false,
-                forceRefresh: true,
-              });
-              if (
-                refreshed.ok &&
-                refreshed.value.valid &&
-                this.state &&
-                JSON.stringify(this.state.credentials) !== JSON.stringify(state.credentials) &&
-                !this.stale(generation)
-              ) {
-                await response.body?.cancel();
-                response = await adapter.execute(retryRequest, structuredClone(this.state), {
-                  ...operation.context,
-                  fetch: attemptFetch,
-                });
-              }
-            }
-            if (!response.ok) {
-              attemptFetch.markFailure();
-            }
-            const changed = this.stale(generation);
-            if (changed) {
-              await response.body?.cancel();
-              operation.finish();
-              return errorResponse(changed.error, 401);
-            }
-            return ownResponse(
-              response,
-              operation.finish,
-              operation.context.signal,
-              attemptFetch.markFailure,
+            const response = await recoverStream(
+              new Request(source, { signal: operation.context.signal }),
+              dispatch,
+              options.streamRetries ?? 3,
             );
+            return ownResponse(response, operation.finish, operation.context.signal);
           } catch (error) {
             operation.finish();
             throw error;

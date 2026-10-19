@@ -1,6 +1,6 @@
 {
   "name": "ai-auth-login",
-  "version": "1.1.2",
+  "version": "1.1.3",
   "description": "Use AI Subscription as OpenAI SDK adapter (Codex/Kimi/...)",
   "type": "module",
   "engines": {

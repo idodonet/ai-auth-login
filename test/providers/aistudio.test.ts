@@ -338,3 +338,55 @@ test("AI Studio public token count uses the browser countTokens route without ge
     await session.close();
   }
 });
+
+test("AI Studio SDK automatically recovers an interrupted browser stream", async () => {
+  const { ProviderSession } = await import("../../src/session.js");
+  const session = new ProviderSession();
+  let generations = 0;
+  try {
+    assert.ok((await session.connect("aistudio", { kind: "relay" })).ok);
+    const connection = session.getConnection()!;
+    const browser = await connectBrowser(connection.url, connection.token);
+    browser.on("message", (raw) => {
+      const message = JSON.parse(raw.toString());
+      if (message.type !== "http_request") return;
+      if (message.payload.url.endsWith("/models")) {
+        browser.send(
+          JSON.stringify({
+            id: message.id,
+            type: "http_response",
+            payload: { status: 200, headers: {}, body: JSON.stringify({ models: [] }) },
+          }),
+        );
+        return;
+      }
+      generations++;
+      const retry = generations > 1;
+      if (retry) assert.equal(JSON.parse(message.payload.body).contents[1].parts[0].text, "Hel");
+      browser.send(
+        JSON.stringify({
+          id: message.id,
+          type: "http_response",
+          payload: {
+            status: 200,
+            headers: { "content-type": ["text/event-stream"] },
+            body: `data: ${JSON.stringify({ candidates: [{ content: { parts: [{ text: retry ? "lo" : "Hel" }] }, ...(retry ? { finishReason: "STOP" } : {}) }] })}\n\n`,
+          },
+        }),
+      );
+    });
+    const created = await session.createSDK();
+    assert.ok(created.ok);
+    let text = "";
+    for await (const part of await created.value.chat.completions.create({
+      model: "gemini-test",
+      messages: [{ role: "user", content: "Translate" }],
+      stream: true,
+    }))
+      text += part.choices[0]?.delta.content ?? "";
+    assert.equal(text, "Hello");
+    assert.equal(generations, 2);
+  } finally {
+    await session.close();
+  }
+});
