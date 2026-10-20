@@ -1,7 +1,8 @@
 This package ports provider authentication, protocol behavior, and model
 catalog information from CLIProxyAPI:
 https://github.com/router-for-me/CLIProxyAPI
-Reference commit: e2bff0107bb307337aaa19018ccddd55f64253d5
+Initial reference: e2bff0107bb307337aaa19018ccddd55f64253d5
+Current compatibility reference: 20c9095cac089c6a8e40554debe4dd8a19d4c14f
 
 The upstream MIT license and copyright notices follow:
 

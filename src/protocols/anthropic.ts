@@ -27,6 +27,7 @@ const adaptiveModels = [
   "claude-fable-5-1",
   "claude-opus-5-5",
   "claude-sonnet-5-5",
+  "claude-haiku-5-5",
 ];
 function nativeBody(body: Wire): Wire {
   checkOptions(body, [
@@ -260,9 +261,26 @@ function usage(value: Wire): Wire {
   };
 }
 function finish(reason: string): string {
-  return reason === "tool_use" ? "tool_calls" : reason === "max_tokens" ? "length" : "stop";
+  return reason === "tool_use"
+    ? "tool_calls"
+    : reason === "max_tokens"
+      ? "length"
+      : ["refusal", "sensitive"].includes(reason)
+        ? "content_filter"
+        : "stop";
 }
-async function convert(body: Wire, sendNative: SendNative, signal: AbortSignal): Promise<Response> {
+const contextWindowError = {
+  message:
+    "Claude stopped because the conversation filled the model context window (stop_reason: model_context_window_exceeded).",
+  type: "invalid_request_error",
+  code: "context_length_exceeded",
+};
+async function convert(
+  body: Wire,
+  sendNative: SendNative,
+  signal: AbortSignal,
+  sendChat?: SendNative,
+): Promise<Response> {
   let native: Wire;
   try {
     native = nativeBody(body);
@@ -271,7 +289,11 @@ async function convert(body: Wire, sendNative: SendNative, signal: AbortSignal):
   }
   const cancellation = new AbortController();
   signal = AbortSignal.any([signal, cancellation.signal]);
-  const response = await sendNative(native, signal);
+  const replayCarriers = body.messages?.some(
+    (message: Wire) => message.reasoning_blocks || message.reasoning_signature,
+  );
+  const response =
+    sendChat && !replayCarriers ? await sendChat(body, signal) : await sendNative(native, signal);
   if (!response.ok) {
     return response;
   }
@@ -297,6 +319,8 @@ async function convert(body: Wire, sendNative: SendNative, signal: AbortSignal):
     } catch {
       return unsupported("Invalid upstream Anthropic completion", 502);
     }
+    if (value.stop_reason.trim().toLowerCase() === "model_context_window_exceeded")
+      return Response.json({ error: contextWindowError }, { status: 400 });
     const blocks = value.content;
     const reasoningBlocks = blocks.filter(
       (b: Wire) => b.type === "thinking" || b.type === "redacted_thinking",
@@ -342,7 +366,7 @@ async function convert(body: Wire, sendNative: SendNative, signal: AbortSignal):
                   }
                 : {}),
             },
-            finish_reason: finish(value.stop_reason),
+            finish_reason: tools.length ? "tool_calls" : finish(value.stop_reason),
           },
         ],
         usage: usage(value.usage ?? {}),
@@ -445,6 +469,12 @@ async function convert(body: Wire, sendNative: SendNative, signal: AbortSignal):
         if (!value.delta.stop_reason) {
           continue;
         }
+        if (
+          String(value.delta.stop_reason).trim().toLowerCase() === "model_context_window_exceeded"
+        ) {
+          yield encodeSSE(undefined, { error: contextWindowError });
+          return;
+        }
         finished = true;
         yield chunk(
           {},
@@ -463,11 +493,16 @@ async function convert(body: Wire, sendNative: SendNative, signal: AbortSignal):
 export async function executeAnthropic(
   request: Request,
   sendNative: SendNative,
+  sendChat?: SendNative,
 ): Promise<Response> {
   const path = new URL(request.url).pathname;
   if (request.method !== "POST") return unsupported("Unsupported Anthropic method", 405);
   if (path === "/v1/responses" || path === "/v1/responses/compact") {
-    return executeResponses(request, (body, signal) => convert(body, sendNative, signal), true);
+    return executeResponses(
+      request,
+      (body, signal) => convert(body, sendNative, signal, sendChat),
+      true,
+    );
   }
   if (
     ![
@@ -480,7 +515,22 @@ export async function executeAnthropic(
     return unsupported("Unsupported Anthropic endpoint", 404);
   const body = await requestBody(request);
   if (body instanceof Response) return body;
-  if (path === "/v1/messages") return sendNative(body, request.signal);
+  if (path === "/v1/messages") {
+    const response = await sendNative(body, request.signal);
+    if (!body.stream || !response.ok || !response.body) return response;
+    const cancellation = new AbortController();
+    const signal = AbortSignal.any([request.signal, cancellation.signal]);
+    async function* events() {
+      for await (const event of parseSSE(response.body!, signal)) {
+        if (!event.data || event.data === "[DONE]") continue;
+        const value = JSON.parse(event.data);
+        yield encodeSSE(event.event === "message" ? undefined : event.event, value);
+        if (value.type === "message_stop" || value.type === "error") return;
+      }
+      throw new Error("Upstream Anthropic stream ended before completion");
+    }
+    return streamResponse(events(), response, () => cancellation.abort());
+  }
   if (path === "/v1/messages/count_tokens") return sendNative(body, request.signal, "count");
   if (path === "/v1/chat/completions/count_tokens") {
     let native: Wire;
@@ -510,5 +560,5 @@ export async function executeAnthropic(
       delete native[key];
     return sendNative(native, request.signal, "count");
   }
-  return convert(body, sendNative, request.signal);
+  return convert(body, sendNative, request.signal, sendChat);
 }

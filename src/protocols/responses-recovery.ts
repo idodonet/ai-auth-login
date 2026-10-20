@@ -10,6 +10,7 @@ export class ResponsesRecovery {
   private offset = 0;
   private sequence = 0;
   private ids = new Map<string, string>();
+  private finished = new Set<number>();
 
   accept(value: JSONBody, retry: boolean): JSONBody | undefined {
     const type = value.type;
@@ -32,6 +33,7 @@ export class ResponsesRecovery {
       item.id = this.ids.get(item.id) ?? item.id;
       if (!["message", "reasoning"].includes(item.type)) this.unsafe = true;
       this.items[value.output_index] = structuredClone(item);
+      if (type === "response.output_item.done") this.finished.add(value.output_index);
     }
     if (value.item_id) value.item_id = this.ids.get(value.item_id) ?? value.item_id;
     const item = this.items[value.output_index];
@@ -71,8 +73,11 @@ export class ResponsesRecovery {
   *continue(): Generator<JSONBody> {
     for (let index = this.offset; index < this.items.length; index++) {
       const item = this.items[index];
-      if (item.status !== "in_progress") continue;
-      item.status = "completed";
+      if (!item || this.finished.has(index)) continue;
+      // Only the provider can complete signed reasoning. A text continuation
+      // must never promote an interrupted reasoning item into replayable state.
+      item.status = item.type === "reasoning" ? "incomplete" : "completed";
+      if (item.type === "reasoning") delete item.encrypted_content;
       for (const [content_index, part] of (item.content ?? []).entries()) {
         if (part.type === "output_text")
           yield {

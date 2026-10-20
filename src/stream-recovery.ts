@@ -172,6 +172,7 @@ export async function recoverStream(
             unsafe = timeline.unsafe;
             terminal = timeline.terminal;
             if (translated) yield encodeSSE(translated.type, translated);
+            if (terminal) return;
             continue;
           }
           id ??= value.id;

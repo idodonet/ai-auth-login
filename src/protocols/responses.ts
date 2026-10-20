@@ -1,3 +1,4 @@
+import { ToolCallIndexes } from "./tool-call-index.js";
 import { seal, unseal, reasoningPrefix, compactionPrefix } from "./capsules.js";
 import { protocolError, rejectFields, translatedHeaders } from "./openai.js";
 import type { JSONBody, NativeFetch } from "./openai.js";
@@ -329,7 +330,8 @@ function responseUsage(usage: JSONBody | undefined): JSONBody | null {
         total_tokens: usage.total_tokens ?? 0,
         input_tokens_details: { cached_tokens: usage.prompt_tokens_details?.cached_tokens ?? 0 },
         output_tokens_details: {
-          reasoning_tokens: usage.completion_tokens_details?.reasoning_tokens ?? 0,
+          reasoning_tokens:
+            usage.completion_tokens_details?.reasoning_tokens ?? usage.reasoning_tokens ?? 0,
         },
       }
     : null;
@@ -549,6 +551,7 @@ async function* chatStreamToResponses(
   };
   const output: JSONBody[] = [],
     calls = new Map<number, number>();
+  const toolIndexes = new ToolCallIndexes();
   let messageIndex: number | undefined, reasoningIndex: number | undefined;
   let finish = "stop";
   const emit = (type: string, data: JSONBody) =>
@@ -649,11 +652,12 @@ async function* chatStreamToResponses(
           output_index: outputIndex,
         });
       }
-      for (const call of delta.tool_calls ?? []) {
-        let outputIndex = calls.get(call.index);
+      for (const [position, call] of (delta.tool_calls ?? []).entries()) {
+        const callIndex = toolIndexes.index(call, position);
+        let outputIndex = calls.get(callIndex);
         if (outputIndex === undefined) {
           outputIndex = output.length;
-          calls.set(call.index, outputIndex);
+          calls.set(callIndex, outputIndex);
           const item = {
             id: `fc_${call.id ?? crypto.randomUUID()}`,
             type: "function_call",
@@ -994,9 +998,11 @@ export async function normalizeResponsesResponse(
       });
     }
     if (value.type === "response.failed" || value.type === "error") {
+      const error = value.response?.error ?? value.error ?? value;
+      const code = error.status ?? error.code;
       return Response.json(
-        { error: value.response?.error ?? value.error ?? value },
-        { status: 502 },
+        { error },
+        { status: Number.isInteger(code) && code >= 400 && code <= 599 ? code : 502 },
       );
     }
   }
@@ -1137,7 +1143,11 @@ export async function executeResponses(
   }
 }
 
-export async function executeChat(request: Request, fetchNative: NativeFetch): Promise<Response> {
+export async function executeChat(
+  request: Request,
+  fetchNative: NativeFetch,
+  fetchChat?: NativeFetch,
+): Promise<Response> {
   let body: JSONBody, translated: JSONBody;
   try {
     body = (await request.json()) as JSONBody;
@@ -1147,7 +1157,11 @@ export async function executeChat(request: Request, fetchNative: NativeFetch): P
   }
   const controller = new AbortController();
   const signal = AbortSignal.any([request.signal, controller.signal]);
-  const response = await fetchNative(translated, signal);
+  const replayCarriers = body.messages?.some((message: JSONBody) => message.reasoning_items);
+  const response =
+    fetchChat && !replayCarriers
+      ? await fetchChat(body, signal)
+      : await fetchNative(translated, signal);
   if (!response.ok) {
     return response;
   }

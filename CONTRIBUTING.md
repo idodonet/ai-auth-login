@@ -1,5 +1,9 @@
 # Contributing
 
+Install Node.js 22 or newer and Go 1.26 or newer. The first native build downloads
+the pinned CLIProxyAPI module and its dependencies. Native sources are in `native/`;
+`npm run build:native` builds the host helper and packing builds six platforms.
+
 Install dependencies with `npm ci` and `npm ci --prefix demo`.
 
 Before submitting a change, run:

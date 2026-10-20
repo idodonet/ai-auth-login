@@ -1,7 +1,13 @@
 import type WebSocket from "ws";
+import { randomUUID } from "node:crypto";
+import { ConversationReplay, ReplayError } from "./replay.js";
 import OpenAI from "openai";
+import { NativeTransport, NativeProtocolError } from "./native.js";
+import { discardResponse } from "./http.js";
+import { refreshClientVersion } from "./providers/client-versions.js";
 import { recoverStream } from "./stream-recovery.js";
-import { responsesToChat } from "./protocols/responses.js";
+import { responsesToChat, executeChat, normalizeResponsesResponse } from "./protocols/responses.js";
+import { executeOpenAI } from "./protocols/openai.js";
 import { fail, ok } from "./result.js";
 import { decodeState, encodeState } from "./state.js";
 import { countedFetch, errorResponse, ownResponse } from "./transport.js";
@@ -28,6 +34,7 @@ import type {
   SavedState,
   SDKOptions,
   SessionStats,
+  SessionOptions,
   TokenCount,
 } from "./types.js";
 
@@ -49,9 +56,14 @@ export class ProviderSession {
     requestsFailed: 0,
   };
 
-  private network: typeof globalThis.fetch;
-  constructor(options: { state?: SavedState; fetch?: typeof globalThis.fetch } = {}) {
-    this.network = options.fetch ?? globalThis.fetch;
+  private readonly network: typeof globalThis.fetch;
+  private native = new NativeTransport();
+  private replay: ConversationReplay | undefined;
+  private readonly defaultNetwork: typeof globalThis.fetch = (input, init) =>
+    this.native.fetch(input, init);
+  constructor(options: SessionOptions = {}) {
+    this.network = options.fetch ?? this.defaultNetwork;
+    this.replay = options.replay === false ? undefined : new ConversationReplay(options.replay);
     if (options.state !== undefined) {
       const restored = decodeState(options.state);
       if (restored.ok) {
@@ -117,12 +129,46 @@ export class ProviderSession {
       }
     }
   }
-  private context(fetch: typeof globalThis.fetch = this.network, signal?: AbortSignal) {
+  private context(
+    fetch: typeof globalThis.fetch = this.network,
+    signal?: AbortSignal,
+    timeout: number | null = 600_000,
+  ) {
     const controller = new AbortController();
     this.controllers.add(controller);
-    const combined = signal ? AbortSignal.any([signal, controller.signal]) : controller.signal;
+    const combined = AbortSignal.any([
+      controller.signal,
+      ...(timeout === null ? [] : [AbortSignal.timeout(timeout)]),
+      ...(signal ? [signal] : []),
+    ]);
+    const provider = this.state?.provider;
+    if (fetch === this.defaultNetwork && (provider === "antigravity" || provider === "xai"))
+      refreshClientVersion(provider, this.native.fetch);
     return {
-      context: { fetch, signal: combined } satisfies ProviderContext,
+      context: {
+        fetch,
+        signal: combined,
+        codexModels: (plan, signal) =>
+          this.native.codexModels(plan, signal, fetch === this.defaultNetwork),
+        prepareClaude: this.native.prepareClaude.bind(this.native),
+        prepareBody: this.native.prepareBody.bind(this.native),
+        prepareDevin: this.native.prepareDevin.bind(this.native),
+        prepareAntigravity: (body, count, signal, chat) =>
+          this.native.prepareAntigravityInteractions(
+            body,
+            signal,
+            count,
+            chat ? "chat" : "generateContent",
+          ),
+        prepareAntigravityInteractions: this.native.prepareAntigravityInteractions.bind(
+          this.native,
+        ),
+        translateAntigravityInteractions: this.native.translateAntigravityInteractions.bind(
+          this.native,
+        ),
+        websocketConnection: this.native.websocketConnection.bind(this.native),
+        cleanAntigravity: this.native.cleanAntigravity.bind(this.native),
+      } satisfies ProviderContext,
       finish: () => {
         this.controllers.delete(controller);
       },
@@ -158,12 +204,18 @@ export class ProviderSession {
     try {
       const result = await action();
       return signal?.aborted ? fail("cancelled", "Operation was cancelled.") : result;
-    } catch {
+    } catch (error) {
       return this.closed
         ? fail("closed", "Session is closed.")
         : signal?.aborted
           ? fail("cancelled", "Operation was cancelled.")
-          : fail("network-error", "Provider request failed.", true);
+          : error instanceof NativeProtocolError
+            ? fail(
+                error.status === 400 || error.status === 422 ? "unsupported" : "provider-error",
+                error.message,
+                error.status === 429 || error.status >= 500,
+              )
+            : fail("network-error", "Provider request failed.", true);
     }
   }
   private abortResources(): void {
@@ -178,13 +230,20 @@ export class ProviderSession {
   private async commit(state: CredentialState, adapter: ProviderAdapter): Promise<void> {
     this.generation++;
     this.revision++;
+    this.refresh.clear();
     this.abortResources();
+    const nativeClosed = this.resetNative();
     const previous = [...new Set(this.adapters.values())].filter((value) => value !== adapter);
     this.adapters.clear();
     this.adapters.set(state.provider, adapter);
     this.state = structuredClone(state);
     this.emit();
-    await Promise.allSettled(previous.map((value) => value.close?.()));
+    await Promise.allSettled([nativeClosed, ...previous.map((value) => value.close?.())]);
+  }
+  private resetNative(): Promise<void> {
+    const previous = this.native;
+    this.native = new NativeTransport();
+    return previous.close();
   }
 
   async checkAuth(): Promise<Result<AuthStatus>> {
@@ -453,7 +512,9 @@ export class ProviderSession {
     return this.read((adapter, state, context) => adapter.listModels(state, context));
   }
 
-  async openResponsesSocket(options: { signal?: AbortSignal } = {}): Promise<Result<WebSocket>> {
+  async openResponsesSocket(
+    options: { signal?: AbortSignal; headers?: HeadersInit } = {},
+  ): Promise<Result<WebSocket>> {
     const auth = await this.checkCredentials(undefined, { validate: false });
     if (!auth.ok) return auth;
     if (!auth.value.valid || !this.state)
@@ -463,9 +524,13 @@ export class ProviderSession {
       adapter = this.getAdapter(state.provider)!;
     if (!adapter.openResponsesSocket)
       return fail("unsupported", "This provider has no Responses WebSocket transport.");
-    const operation = this.context(undefined, options.signal);
+    const operation = this.context(undefined, options.signal, null);
     const result = await this.safe(
-      () => adapter.openResponsesSocket!(state, operation.context),
+      () =>
+        adapter.openResponsesSocket!(state, {
+          ...operation.context,
+          socketHeaders: new Headers(options.headers),
+        }),
       operation.context.signal,
     );
     const stale = this.stale(generation);
@@ -500,7 +565,8 @@ export class ProviderSession {
         state,
         context,
       );
-      if (!response.ok)
+      if (!response.ok) {
+        await discardResponse(response);
         return fail(
           response.status === 404
             ? "unsupported"
@@ -512,6 +578,7 @@ export class ProviderSession {
           "Token counting failed.",
           response.status === 429 || response.status >= 500,
         );
+      }
       const value = (await response.json()) as { input_tokens?: unknown; estimated?: boolean };
       if (!Number.isSafeInteger(value.input_tokens) || Number(value.input_tokens) < 0)
         return fail("provider-error", "Invalid upstream token count.");
@@ -521,11 +588,31 @@ export class ProviderSession {
 
   async createSDK(options: SDKOptions = {}): Promise<Result<OpenAI>> {
     if (
+      options.conversationId !== undefined &&
+      (typeof options.conversationId !== "string" ||
+        !options.conversationId.trim() ||
+        options.conversationId.length > 512)
+    )
+      return fail(
+        "invalid-state",
+        "conversationId must be a nonempty string up to 512 characters.",
+      );
+    if (
+      options.responsesTransport !== undefined &&
+      !["auto", "http", "websocket"].includes(options.responsesTransport)
+    )
+      return fail("invalid-state", "Invalid responsesTransport.");
+    if (
       options.streamRetries !== undefined &&
       (!Number.isSafeInteger(options.streamRetries) || options.streamRetries < 0)
     )
       return fail("invalid-state", "streamRetries must be a nonnegative integer.");
     const network = options.fetch ?? this.network;
+    if (options.responsesTransport === "websocket" && network !== this.defaultNetwork)
+      return fail(
+        "unsupported",
+        "Managed WebSockets require the package's native transport; custom fetch owns HTTP requests.",
+      );
     const auth = await this.checkCredentials(network);
     if (!auth.ok) {
       return auth;
@@ -534,6 +621,7 @@ export class ProviderSession {
       return fail("auth-required", "Authenticate this session first.");
     }
     const generation = this.generation;
+    const conversation = options.conversationId ?? randomUUID();
     const managed = { ...options } as Record<string, unknown>;
     for (const key of [
       "apiKey",
@@ -543,6 +631,8 @@ export class ProviderSession {
       "dataResidency",
       "workloadIdentity",
       "streamRetries",
+      "conversationId",
+      "responsesTransport",
     ]) {
       delete managed[key];
     }
@@ -580,7 +670,7 @@ export class ProviderSession {
           401,
         );
       }
-      const state = structuredClone(this.state);
+      let state = structuredClone(this.state);
       const adapter = this.getAdapter(state.provider)!;
       const operation = this.context(network, request.signal);
       try {
@@ -621,12 +711,81 @@ export class ProviderSession {
           headers.delete(key);
         }
         const cleaned = new Request(request, { headers });
-        const attemptFetch = countedFetch(network, this.stats);
-        const retryRequest = cleaned.clone();
-        let response = await adapter.execute(cleaned, state, {
+        const useManaged =
+          network === this.defaultNetwork &&
+          options.responsesTransport !== "http" &&
+          ["codex", "xai"].includes(state.provider);
+        const session =
+          request.headers.get("session-id") ??
+          request.headers.get("session_id") ??
+          request.headers.get("x-grok-conv-id") ??
+          conversation;
+        const attemptFetch = countedFetch(async (input, init) => {
+          const target = new Request(input, init);
+          return useManaged && new URL(target.url).origin === "https://provider-session.invalid"
+            ? this.native.executeManaged(
+                target,
+                state,
+                session,
+                options.responsesTransport !== "websocket",
+              )
+            : network(input, init);
+        }, this.stats);
+        const executionContext: ProviderContext = {
           ...operation.context,
           fetch: attemptFetch,
-        });
+          responsesHTTP: (input, credentials) => {
+            const headers = new Headers(input.headers);
+            headers.set("session-id", session);
+            return this.native.responsesHTTP(
+              new Request(input, {
+                headers,
+                signal: AbortSignal.any([input.signal, operation.context.signal]),
+              }),
+              credentials,
+              attemptFetch,
+            );
+          },
+          captureReasoning: !!this.replay,
+          ...(useManaged
+            ? {
+                managedResponses: (input: Request) => {
+                  const send = async (body: Record<string, any>, signal: AbortSignal) => {
+                    const stream = body.stream === true;
+                    const h = new Headers(input.headers);
+                    h.set("session-id", session);
+                    const response = await attemptFetch(
+                      new Request("https://provider-session.invalid/v1/responses", {
+                        method: "POST",
+                        headers: h,
+                        body: JSON.stringify({
+                          ...body,
+                          stream: true,
+                          ...(this.replay
+                            ? {
+                                include: [
+                                  ...new Set([
+                                    ...(Array.isArray(body.include) ? body.include : []),
+                                    "reasoning.encrypted_content",
+                                  ]),
+                                ],
+                              }
+                            : {}),
+                        }),
+                        signal,
+                      }),
+                    );
+                    return stream ? response : normalizeResponsesResponse(response, signal, true);
+                  };
+                  return new URL(input.url).pathname === "/v1/chat/completions"
+                    ? executeChat(input, send)
+                    : executeOpenAI(input, send);
+                },
+              }
+            : {}),
+        };
+        const retryRequest = cleaned.clone();
+        let response = await adapter.execute(cleaned, state, executionContext);
         if (response.status === 401) {
           attemptFetch.markFailure();
           const refreshed = await this.checkCredentials(network, {
@@ -641,10 +800,8 @@ export class ProviderSession {
             !this.stale(generation)
           ) {
             await response.body?.cancel();
-            response = await adapter.execute(retryRequest, structuredClone(this.state), {
-              ...operation.context,
-              fetch: attemptFetch,
-            });
+            state = structuredClone(this.state);
+            response = await adapter.execute(retryRequest, state, executionContext);
           }
         }
         if (!response.ok) {
@@ -664,6 +821,16 @@ export class ProviderSession {
         );
       } catch (error) {
         operation.finish();
+        if (error instanceof NativeProtocolError && !operation.context.signal.aborted)
+          return Response.json(
+            {
+              error: {
+                message: error.message,
+                type: error.status >= 500 ? "server_error" : "invalid_request_error",
+              },
+            },
+            { status: error.status },
+          );
         throw error;
       }
     };
@@ -674,16 +841,46 @@ export class ProviderSession {
         baseURL: "https://provider-session.invalid/v1",
         fetch: async (input, init) => {
           const source = new Request(input, init);
-          const operation = this.context(network, source.signal);
+          const operation = this.context(network, source.signal, options.timeout ?? 600_000);
           try {
+            const state = this.state;
+            const scope =
+              source.headers.get("session-id") ??
+              source.headers.get("session_id") ??
+              source.headers.get("x-grok-conv-id") ??
+              options.conversationId ??
+              "";
+            const replay =
+              this.replay && state && !this.stale(generation)
+                ? await this.replay.prepare(
+                    new Request(source, { signal: operation.context.signal }),
+                    structuredClone(state),
+                    scope,
+                  )
+                : { request: source, capture: async (response: Response) => response };
             const response = await recoverStream(
-              new Request(source, { signal: operation.context.signal }),
+              new Request(replay.request, { signal: operation.context.signal }),
               dispatch,
               options.streamRetries ?? 3,
             );
-            return ownResponse(response, operation.finish, operation.context.signal);
+            return ownResponse(
+              await replay.capture(response),
+              operation.finish,
+              operation.context.signal,
+            );
           } catch (error) {
             operation.finish();
+            if (error instanceof ReplayError)
+              return Response.json(
+                {
+                  error: {
+                    message: error.message,
+                    type: "conversation_replay_error",
+                    code: "conversation_replay_error",
+                  },
+                },
+                { status: error.status, headers: { "x-should-retry": "false" } },
+              );
             throw error;
           }
         },
@@ -701,6 +898,7 @@ export class ProviderSession {
     this.abortResources();
     this.state = null;
     this.restoreFailure = "missing-state";
+    await this.resetNative();
     this.emit();
     const previous = [...new Set(this.adapters.values())];
     this.adapters.clear();
@@ -719,5 +917,6 @@ export class ProviderSession {
       [...new Set(this.adapters.values())].map((adapter) => adapter.close?.()),
     );
     this.adapters.clear();
+    await this.native.close();
   }
 }

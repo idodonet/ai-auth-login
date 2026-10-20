@@ -210,7 +210,7 @@ test("Antigravity rechecks completed onboarding once and preserves lookup failur
         return Response.json({ email: "a@example.test" });
       }
       if (url.endsWith(":loadCodeAssist")) {
-        assert.equal(url, "https://cloudcode-pa.googleapis.com/v1internal:loadCodeAssist");
+        assert.equal(url, "https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist");
         if (++loads === 1) {
           firstLookup = init;
           return Response.json({});

@@ -133,7 +133,7 @@ test("Vertex execution translates a consumed SDK request without rereading it", 
           "https://aiplatform.googleapis.com/v1/publishers/google/models/gemini-2.5-flash:generateContent",
         );
         const body = JSON.parse(String(init?.body));
-        assert.equal(body.model, undefined);
+        assert.equal(body.model, "gemini-2.5-flash");
         assert.equal(body.stream, undefined);
         assert.equal(body.contents[0].parts[0].text, "hello");
         return Response.json({

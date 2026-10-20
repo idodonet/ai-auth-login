@@ -98,7 +98,7 @@ test("Meta forwards native Responses JSON and preserves real response shape", as
   );
   assert.deepEqual(await response.json(), upstream);
   const models = await meta.listModels(credentials, ctx);
-  assert.equal(models.ok && models.value[0]?.id, "muse-spark-1.3");
+  assert.equal(models.ok && models.value[0]?.id, "muse-wonder-1.0");
 });
 
 test("Meta real SDK returns Responses and models without a local port", async () => {
@@ -137,7 +137,7 @@ test("Meta real SDK returns Responses and models without a local port", async ()
     (await sdk.responses.create({ model: "muse-spark-1.3", input: "hello" })).output_text,
     "hello",
   );
-  assert.equal((await sdk.models.list()).data[0]?.id, "muse-spark-1.3");
+  assert.equal((await sdk.models.list()).data[0]?.id, "muse-wonder-1.0");
 });
 
 test("Meta request preparation skips mint; forced refresh remints once", async () => {

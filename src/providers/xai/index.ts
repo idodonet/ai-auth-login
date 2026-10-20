@@ -9,6 +9,7 @@ import type { CredentialState, ProviderAdapter, ProviderContext } from "../contr
 import { executeOpenAI, protocolError } from "../../protocols/openai.js";
 import { executeChat, normalizeResponsesResponse } from "../../protocols/responses.js";
 import { quota, quotaJSON, record, number, percent, timestamp, window } from "../quota.js";
+import { clientVersion } from "../client-versions.js";
 
 const clientID = "b1a00492-073a-47ea-816f-4c329264a828";
 const scope = "openid profile email offline_access grok-cli:access api:access";
@@ -52,6 +53,7 @@ async function discovery(context: ProviderContext) {
     redirect: "error",
   });
   if (!response.ok) {
+    await response.body?.cancel().catch(() => {});
     throw new Error("xAI discovery failed");
   }
   const data = (await response.json()) as Record<string, unknown>;
@@ -229,6 +231,7 @@ export const xai: ProviderAdapter = {
           signal: context.signal,
           redirect: "error",
         });
+        await response.body?.cancel().catch(() => {});
         if (response.status === 401 || response.status === 403) {
           return fail("auth-required", "xAI API key is invalid.");
         }
@@ -394,7 +397,16 @@ export const xai: ProviderAdapter = {
     if (typeof token !== "string" || !token)
       return fail("auth-required", "xAI authentication required.");
     const h = new Headers({ Authorization: `Bearer ${token}`, "Content-Type": "application/json" });
-    return connectResponsesSocket("https://api.x.ai/v1", h, context.signal);
+    const conversation =
+      context.socketHeaders?.get("x-grok-conv-id") ?? context.socketHeaders?.get("session-id");
+    if (conversation) h.set("x-grok-conv-id", conversation);
+    return connectResponsesSocket(
+      "https://api.x.ai/v1",
+      h,
+      context.signal,
+      context.websocketConnection,
+      "xai",
+    );
   },
   async execute(request, state, context) {
     if (
@@ -404,6 +416,18 @@ export const xai: ProviderAdapter = {
     )
       return estimateTokens(request);
     const path = new URL(request.url).pathname.replace(/^\/v1/, "");
+    if (
+      request.method === "POST" &&
+      ["/responses", "/chat/completions"].includes(path) &&
+      context.managedResponses
+    )
+      return context.managedResponses(request, state);
+    if (
+      request.method === "POST" &&
+      ["/responses", "/responses/compact", "/chat/completions"].includes(path) &&
+      context.responsesHTTP
+    )
+      return context.responsesHTTP(request, state);
     const apiKey = typeof state.credentials.apiKey === "string" ? state.credentials.apiKey : null;
     const token = apiKey ?? state.credentials.accessToken;
     if (typeof token !== "string" || !token) {
@@ -413,13 +437,18 @@ export const xai: ProviderAdapter = {
     const headers = new Headers({
       Authorization: `Bearer ${token}`,
       "Content-Type": "application/json",
+      Accept: "application/json",
+      Connection: "Keep-Alive",
     });
+    const incoming = request.headers;
+    const conversation = incoming.get("x-grok-conv-id") ?? incoming.get("session-id");
+    if (conversation) headers.set("x-grok-conv-id", conversation);
     if (!apiKey) {
       headers.set("X-XAI-Token-Auth", "xai-grok-cli");
-      headers.set("x-grok-client-version", "1.0.44");
+      headers.set("x-grok-client-version", clientVersion("xai"));
       headers.set("x-grok-client-identifier", "grok-shell");
       headers.set("x-authenticateresponse", "authenticate-response");
-      headers.set("User-Agent", "xai-grok-workspace/1.0.44");
+      headers.set("User-Agent", `xai-grok-workspace/${clientVersion("xai")}`);
     }
     if (path === "/audio/speech" || path === "/tts")
       return executeSpeech(
@@ -446,10 +475,28 @@ export const xai: ProviderAdapter = {
       return (path === "/chat/completions" ? executeChat : executeOpenAI)(
         request,
         async (body, signal) => {
+          // CPA always consumes Responses SSE upstream, including nonstream SDK calls.
+          headers.set("Accept", "text/event-stream");
+          const native: Record<string, unknown> = { ...body, stream: true };
+          if (context.captureReasoning)
+            native.include = [
+              ...new Set([
+                ...(Array.isArray(body.include) ? body.include : []),
+                "reasoning.encrypted_content",
+              ]),
+            ];
+          for (const key of [
+            "previous_response_id",
+            "prompt_cache_retention",
+            "safety_identifier",
+            "stream_options",
+            "stop",
+          ])
+            delete native[key];
           const response = await context.fetch(`${base}/responses`, {
             method: "POST",
             headers,
-            body: JSON.stringify(body),
+            body: JSON.stringify(native),
             signal: AbortSignal.any([signal, context.signal]),
             redirect: "error",
           });

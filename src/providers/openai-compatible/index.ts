@@ -64,14 +64,23 @@ export function createProvider(): ProviderAdapter {
     headers.delete("authorization");
     headers.delete("x-api-key");
     headers.set("authorization", `Bearer ${state.credentials.apiKey}`);
+    if (!headers.get("user-agent")?.trim()) headers.set("user-agent", "cli-proxy-openai-compat");
+    // OpenAI SDK metadata describes the local adapter caller, not this upstream hop.
+    for (const key of [...headers.keys()]) if (key.startsWith("x-stainless-")) headers.delete(key);
     const hasBody = request.method !== "GET" && request.method !== "HEAD";
+    const body =
+      hasBody && headers.get("content-type")?.includes("application/json")
+        ? await request.arrayBuffer()
+        : hasBody
+          ? request.body
+          : undefined;
     return context.fetch(target, {
       method: request.method,
       headers,
-      body: hasBody ? request.body : undefined,
+      body,
       signal: context.signal,
       redirect: "manual",
-      ...(hasBody ? { duplex: "half" } : {}),
+      ...(body instanceof ReadableStream ? { duplex: "half" } : {}),
     } as RequestInit);
   };
   const listModels = async (
@@ -81,6 +90,7 @@ export function createProvider(): ProviderAdapter {
     try {
       const response = await execute(new Request("https://sdk.invalid/v1/models"), state, context);
       if (!response.ok) {
+        await response.body?.cancel().catch(() => {});
         return fail(
           response.status === 401 || response.status === 403
             ? "auth-required"

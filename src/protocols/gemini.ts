@@ -4,7 +4,7 @@ import { parseSSE, encodeSSE } from "./sse.js";
 import { checkOptions, imageSource, unsupported, streamResponse } from "./anthropic.js";
 import type { Wire, SendNative } from "./anthropic.js";
 
-function nativeBody(body: Wire): Wire {
+function nativeBody(body: Wire, preserveToolIDs = false): Wire {
   checkOptions(body, [
     "model",
     "messages",
@@ -55,6 +55,7 @@ function nativeBody(body: Wire): Wire {
       }
       parts.push({
         functionResponse: {
+          ...(preserveToolIDs && message.tool_call_id ? { id: message.tool_call_id } : {}),
           name,
           response:
             typeof response === "object" && response !== null && !Array.isArray(response)
@@ -136,7 +137,11 @@ function nativeBody(body: Wire): Wire {
     for (const call of message.tool_calls ?? []) {
       callNames.set(call.id, call.function.name);
       parts.push({
-        functionCall: { name: call.function.name, args: JSON.parse(call.function.arguments) },
+        functionCall: {
+          ...(preserveToolIDs && call.id ? { id: call.id } : {}),
+          name: call.function.name,
+          args: JSON.parse(call.function.arguments),
+        },
         ...(call.thought_signature ? { thoughtSignature: call.thought_signature } : {}),
       });
     }
@@ -274,6 +279,56 @@ function finish(reason: string, tools: boolean): string {
         ? "tool_calls"
         : "stop";
 }
+function geminiFrames(data: string): Wire[] {
+  const parsed: unknown = JSON.parse(data);
+  const values = Array.isArray(parsed) ? parsed : [parsed];
+  if (values.some((value) => !value || typeof value !== "object" || Array.isArray(value)))
+    throw new Error("Invalid Gemini stream envelope");
+  return values as Wire[];
+}
+/** Native protocols also finish at their terminal event, not at socket EOF. */
+function nativeStream(
+  response: Response,
+  signal: AbortSignal,
+  interactions = false,
+  count = 1,
+): Response {
+  if (!response.ok || !response.body) return response;
+  const cancellation = new AbortController();
+  const combined = AbortSignal.any([signal, cancellation.signal]);
+  async function* events() {
+    const seen = new Set<number>(),
+      finished = new Set<number>();
+    for await (const event of parseSSE(response.body!, combined)) {
+      if (!event.data || event.data === "[DONE]") continue;
+      let terminal = false;
+      for (const envelope of geminiFrames(event.data)) {
+        const value = envelope.response ?? envelope;
+        if (envelope.error || value.error) terminal = true;
+        if (interactions) {
+          const type = value.event_type ?? value.type ?? event.event;
+          if (["interaction.completed", "interaction.failed", "finish", "error"].includes(type))
+            terminal = true;
+        } else {
+          if (!value.candidates?.length && value.promptFeedback?.blockReason) terminal = true;
+          for (const [position, candidate] of (value.candidates ?? []).entries()) {
+            const index = candidate.index ?? position;
+            seen.add(index);
+            if (candidate.finishReason) finished.add(index);
+          }
+        }
+      }
+      yield encodeSSE(event.event === "message" ? undefined : event.event, event.data);
+      if (
+        terminal ||
+        (!interactions && finished.size >= count && [...seen].every((index) => finished.has(index)))
+      )
+        return;
+    }
+    throw new Error(`${interactions ? "Interactions" : "Gemini"} stream ended before completion`);
+  }
+  return streamResponse(events(), response, () => cancellation.abort());
+}
 function message(parts: Wire[]): Wire {
   const text = parts
     .filter((p) => p.text !== undefined && !p.thought)
@@ -314,16 +369,30 @@ function message(parts: Wire[]): Wire {
     ...(images.length ? { images } : {}),
   };
 }
-async function convert(body: Wire, sendNative: SendNative, signal: AbortSignal): Promise<Response> {
+async function convert(
+  body: Wire,
+  sendNative: SendNative,
+  signal: AbortSignal,
+  sendChat?: SendNative,
+  preserveToolIDs = false,
+): Promise<Response> {
   let native: Wire;
   try {
-    native = nativeBody(body);
+    native = nativeBody(body, preserveToolIDs);
   } catch (error) {
     return unsupported((error as Error).message);
   }
   const cancellation = new AbortController();
   signal = AbortSignal.any([signal, cancellation.signal]);
-  const response = await sendNative(native, signal);
+  // These public replay carriers are SDK extensions to the pinned Chat format.
+  const replayCarriers = body.messages?.some(
+    (message: Wire) => message.reasoning_blocks || message.reasoning_signature,
+  );
+  const response =
+    sendChat && !replayCarriers && !String(body.model).startsWith("imagen-")
+      ? await sendChat(body, signal)
+      : await sendNative(native, signal);
+  const candidateCount = body.n ?? native.generationConfig?.candidateCount ?? 1;
   if (!response.ok) {
     return response;
   }
@@ -414,71 +483,77 @@ async function convert(body: Wire, sendNative: SendNative, signal: AbortSignal):
       if (!event.data || event.data === "[DONE]") {
         continue;
       }
-      const envelope = JSON.parse(event.data) as Wire;
-      const value = envelope.response ?? envelope;
-      id = value.responseId ?? id;
-      if (value.error) {
-        yield encodeSSE(undefined, { error: value.error });
-        return;
-      }
-      if (!value.candidates?.length && value.promptFeedback?.blockReason) {
+      for (const envelope of geminiFrames(event.data)) {
+        const value = envelope.response ?? envelope;
+        id = value.responseId ?? id;
+        if (envelope.error || value.error) {
+          yield encodeSSE(undefined, { error: envelope.error || value.error });
+          return;
+        }
+        if (!value.candidates?.length && value.promptFeedback?.blockReason) {
+          yield encodeSSE(undefined, {
+            error: {
+              message: `Gemini blocked prompt: ${value.promptFeedback.blockReason}`,
+              code: "content_filter",
+            },
+          });
+          return;
+        }
+        const choices: Wire[] = [];
+        for (const [position, candidate] of (value.candidates ?? []).entries()) {
+          const index = candidate.index ?? position;
+          const delta: Wire = {};
+          if (candidate.finishReason) finished.add(index);
+          if (!announced.has(index)) {
+            delta.role = "assistant";
+            announced.add(index);
+          }
+          const msg = message(candidate.content?.parts ?? []);
+          if (msg.content !== null) {
+            delta.content = msg.content;
+          }
+          if (msg.reasoning_content) {
+            delta.reasoning_content = msg.reasoning_content;
+          }
+          if (msg.reasoning_signature) {
+            delta.reasoning_signature = msg.reasoning_signature;
+          }
+          if (msg.reasoning_blocks) {
+            delta.reasoning_blocks = msg.reasoning_blocks;
+          }
+          if (msg.images) {
+            delta.images = msg.images;
+          }
+          if (msg.tool_calls) {
+            hasTools.add(index);
+            delta.tool_calls = msg.tool_calls.map((call: Wire) => ({
+              index: toolIndex++,
+              ...call,
+            }));
+          }
+          choices.push({
+            index,
+            delta,
+            finish_reason: candidate.finishReason
+              ? finish(candidate.finishReason, hasTools.has(index))
+              : null,
+          });
+        }
         yield encodeSSE(undefined, {
-          error: {
-            message: `Gemini blocked prompt: ${value.promptFeedback.blockReason}`,
-            code: "content_filter",
-          },
-        });
-        return;
-      }
-      const choices: Wire[] = [];
-      for (const candidate of value.candidates ?? []) {
-        const index = candidate.index ?? 0;
-        const delta: Wire = {};
-        if (candidate.finishReason) finished.add(index);
-        if (!announced.has(index)) {
-          delta.role = "assistant";
-          announced.add(index);
-        }
-        const msg = message(candidate.content?.parts ?? []);
-        if (msg.content !== null) {
-          delta.content = msg.content;
-        }
-        if (msg.reasoning_content) {
-          delta.reasoning_content = msg.reasoning_content;
-        }
-        if (msg.reasoning_signature) {
-          delta.reasoning_signature = msg.reasoning_signature;
-        }
-        if (msg.reasoning_blocks) {
-          delta.reasoning_blocks = msg.reasoning_blocks;
-        }
-        if (msg.images) {
-          delta.images = msg.images;
-        }
-        if (msg.tool_calls) {
-          hasTools.add(index);
-          delta.tool_calls = msg.tool_calls.map((call: Wire) => ({ index: toolIndex++, ...call }));
-        }
-        choices.push({
-          index,
-          delta,
-          finish_reason: candidate.finishReason
-            ? finish(candidate.finishReason, hasTools.has(index))
-            : null,
+          id,
+          object: "chat.completion.chunk",
+          created: Math.floor(Date.now() / 1000),
+          model: value.modelVersion ?? body.model,
+          choices,
+          ...(body.stream_options?.include_usage && value.usageMetadata
+            ? { usage: usage(value.usageMetadata) }
+            : {}),
         });
       }
-      yield encodeSSE(undefined, {
-        id,
-        object: "chat.completion.chunk",
-        created: Math.floor(Date.now() / 1000),
-        model: value.modelVersion ?? body.model,
-        choices,
-        ...(body.stream_options?.include_usage && value.usageMetadata
-          ? { usage: usage(value.usageMetadata) }
-          : {}),
-      });
+      if (finished.size >= candidateCount && [...announced].every((index) => finished.has(index)))
+        break;
     }
-    if (!announced.size || [...announced].some((index) => !finished.has(index))) {
+    if (finished.size < candidateCount || [...announced].some((index) => !finished.has(index))) {
       throw new Error("Gemini stream ended before completion");
     }
     yield encodeSSE(undefined, "[DONE]");
@@ -489,6 +564,8 @@ export async function executeGemini(
   request: Request,
   sendNative: SendNative,
   allowCompact = false,
+  sendChat?: SendNative,
+  preserveToolIDs = false,
 ): Promise<Response> {
   const path = new URL(request.url).pathname;
   if (request.method !== "POST") return unsupported("Unsupported Gemini method", 405);
@@ -499,7 +576,7 @@ export async function executeGemini(
   if (path === "/v1/responses" || (allowCompact && path === "/v1/responses/compact")) {
     return executeResponses(
       request,
-      (body, signal) => convert(body, sendNative, signal),
+      (body, signal) => convert(body, sendNative, signal, sendChat, preserveToolIDs),
       allowCompact,
     );
   }
@@ -515,7 +592,7 @@ export async function executeGemini(
   const body = await requestBody(request);
   if (body instanceof Response) return body;
   if (native) {
-    return sendNative(
+    const response = await sendNative(
       {
         ...body,
         model: decodeURIComponent(native[1]!),
@@ -524,17 +601,27 @@ export async function executeGemini(
       request.signal,
       native[2] === "countTokens" ? "count" : undefined,
     );
+    return native[2] === "streamGenerateContent"
+      ? nativeStream(
+          response,
+          request.signal,
+          false,
+          body.generationConfig?.candidateCount ?? body.generation_config?.candidate_count ?? 1,
+        )
+      : response;
   }
   if (path.endsWith("/count_tokens")) {
     let translated: Wire;
     try {
-      translated = nativeBody(body);
+      translated = nativeBody(body, preserveToolIDs);
     } catch (error) {
       return unsupported(error instanceof Error ? error.message : "Invalid count request");
     }
     delete translated.stream;
     delete translated.generationConfig;
-    const response = await sendNative(translated, request.signal, "count");
+    const response = sendChat
+      ? await sendChat(body, request.signal, "count")
+      : await sendNative(translated, request.signal, "count");
     if (!response.ok) return response;
     try {
       const value = (await response.json()) as Wire;
@@ -548,7 +635,7 @@ export async function executeGemini(
       return unsupported("Invalid upstream token count", 502);
     }
   }
-  return convert(body, sendNative, request.signal);
+  return convert(body, sendNative, request.signal, sendChat, preserveToolIDs);
 }
 
 function interactionsBody(body: Wire): Wire {
@@ -692,6 +779,25 @@ function interactionUsage(value: Wire): Wire {
     },
   };
 }
+function interactionUsageFrom(root: Wire): Wire {
+  return interactionUsage(
+    root.interaction?.usage ??
+      root.usage ??
+      root.metadata?.total_usage ??
+      root.metadata?.usage ??
+      root.interaction?.metadata?.total_usage ??
+      root.interaction?.metadata?.usage ??
+      {},
+  );
+}
+function interactionFinish(root: Wire, tools: boolean): string {
+  const value = root.interaction ?? root;
+  const reason = value.finish_reason || root.finish_reason;
+  if (reason === "content_filter") return "content_filter";
+  if ((value.status || root.status) === "incomplete" || ["length", "max_tokens"].includes(reason))
+    return "length";
+  return tools ? "tool_calls" : "stop";
+}
 async function convertInteractions(
   body: Wire,
   sendNative: SendNative,
@@ -787,10 +893,10 @@ async function convertInteractions(
               ...(tools.length ? { tool_calls: tools } : {}),
               ...(reasoning ? { reasoning_content: reasoning } : {}),
             },
-            finish_reason: tools.length ? "tool_calls" : "stop",
+            finish_reason: interactionFinish(root, tools.length > 0),
           },
         ],
-        usage: interactionUsage(value.usage ?? {}),
+        usage: interactionUsageFrom(root),
       },
       { status: response.status, headers: translatedHeaders(response) },
     );
@@ -861,14 +967,15 @@ async function convertInteractions(
         completed = true;
         yield chunk(
           {},
-          indexes.size ? "tool_calls" : "stop",
-          body.stream_options?.include_usage
-            ? { usage: interactionUsage(value.interaction?.usage ?? value.usage ?? {}) }
-            : {},
+          interactionFinish(value, indexes.size > 0),
+          body.stream_options?.include_usage ? { usage: interactionUsageFrom(value) } : {},
         );
+        break;
       }
-      if (type === "interaction.failed" || type === "error") {
-        yield encodeSSE(undefined, { error: value.error ?? { message: "Interaction failed" } });
+      if (type === "interaction.failed" || type === "response.failed" || type === "error") {
+        yield encodeSSE(undefined, {
+          error: value.error ?? value.interaction?.error ?? { message: "Interaction failed" },
+        });
         return;
       }
     }
@@ -887,11 +994,21 @@ export async function executeInteractions(
     return executeResponses(request, (body, signal) =>
       convertInteractions(body, sendNative, signal),
     );
-  if (!["/v1beta/interactions", "/v1/interactions", "/v1/chat/completions"].includes(path))
+  if (
+    ![
+      "/v1beta/interactions",
+      "/v1beta1/interactions",
+      "/v1/interactions",
+      "/v1/chat/completions",
+    ].includes(path)
+  )
     return unsupported("Unsupported Interactions endpoint", 404);
   const body = await requestBody(request);
   if (body instanceof Response) return body;
-  if (path !== "/v1/chat/completions") return sendNative(body, request.signal);
+  if (path !== "/v1/chat/completions") {
+    const response = await sendNative(body, request.signal);
+    return body.stream ? nativeStream(response, request.signal, true) : response;
+  }
   return convertInteractions(body, sendNative, request.signal);
 }
 
@@ -899,6 +1016,7 @@ export async function executeInteractions(
 export async function collectGeminiStream(
   response: Response,
   signal: AbortSignal,
+  candidateCount = 1,
 ): Promise<Response> {
   if (!response.body) throw new Error("Gemini stream has no body");
   const candidates = new Map<number, Wire>();
@@ -907,38 +1025,60 @@ export async function collectGeminiStream(
     wrapped = false;
   for await (const event of parseSSE(response.body, signal)) {
     if (event.data === "[DONE]") continue;
-    const value = JSON.parse(event.data) as Wire;
-    if (value.error)
-      return Response.json(value, { status: 502, headers: translatedHeaders(response) });
-    wrapped ||= !!value.response;
-    envelope = { ...envelope, ...value };
-    const native = value.response ?? value;
-    result = { ...result, ...native };
-    for (const candidate of native.candidates ?? []) {
-      const index = candidate.index ?? 0;
-      const prior = candidates.get(index);
-      const parts = [...(prior?.content?.parts ?? [])];
-      for (const part of candidate.content?.parts ?? []) {
-        const last = parts.at(-1);
-        if (
-          typeof part.text === "string" &&
-          last &&
-          typeof last.text === "string" &&
-          !!part.thought === !!last.thought &&
-          !last.thoughtSignature
-        ) {
-          const text = last.text + part.text;
-          Object.assign(last, part, { text });
-        } else parts.push({ ...part });
+    for (const value of geminiFrames(event.data)) {
+      const native = value.response ?? value;
+      if (value.error || native.error)
+        return Response.json(
+          { error: value.error || native.error },
+          { status: 502, headers: translatedHeaders(response) },
+        );
+      if (!native.candidates?.length && native.promptFeedback?.blockReason)
+        return Response.json(
+          {
+            error: {
+              message: `Gemini blocked prompt: ${native.promptFeedback.blockReason}`,
+              code: "content_filter",
+            },
+          },
+          { status: 400, headers: translatedHeaders(response) },
+        );
+      wrapped ||= !!value.response;
+      envelope = { ...envelope, ...value };
+      result = { ...result, ...native };
+      for (const [position, candidate] of (native.candidates ?? []).entries()) {
+        const index = candidate.index ?? position;
+        const prior = candidates.get(index);
+        const parts = [...(prior?.content?.parts ?? [])];
+        for (const part of candidate.content?.parts ?? []) {
+          const last = parts.at(-1);
+          if (
+            typeof part.text === "string" &&
+            last &&
+            typeof last.text === "string" &&
+            !!part.thought === !!last.thought &&
+            !last.thoughtSignature
+          ) {
+            const text = last.text + part.text;
+            Object.assign(last, part, { text });
+          } else parts.push({ ...part });
+        }
+        candidates.set(index, {
+          ...prior,
+          ...candidate,
+          content: { ...prior?.content, ...candidate.content, parts },
+        });
       }
-      candidates.set(index, {
-        ...prior,
-        ...candidate,
-        content: { ...prior?.content, ...candidate.content, parts },
-      });
     }
+    if (
+      candidates.size >= candidateCount &&
+      [...candidates.values()].every((candidate) => candidate.finishReason)
+    )
+      break;
   }
-  if (!candidates.size || [...candidates.values()].some((candidate) => !candidate.finishReason)) {
+  if (
+    candidates.size < candidateCount ||
+    [...candidates.values()].some((candidate) => !candidate.finishReason)
+  ) {
     throw new Error("Gemini stream ended before completion");
   }
   result.candidates = [...candidates.values()];

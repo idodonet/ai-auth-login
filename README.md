@@ -1,8 +1,8 @@
 # ai-auth-login
 
-Provider login and an OpenAI SDK client in one TypeScript package. Connect with browser login, an API key, a service account, or an AI Studio browser relay. The SDK sends requests in-process without a proxy server.
+Provider login and an OpenAI SDK client in one TypeScript package. Connect with browser login, an API key, a service account, or an AI Studio browser relay. The SDK uses a private native helper for provider HTTP/WebSocket connections and Claude request preparation, without a proxy server. Completed conversation/reasoning state is persisted locally by default; Codex/xAI SDK requests also manage WebSocket reuse, reconnect and safe HTTP fallback. See [replay and transport options](docs/sdk.md#durable-conversation-and-reasoning-replay).
 
-Requires Node.js 22 or newer. Provider support is listed in the [compatibility matrix](docs/compatibility.md).
+Requires Node.js 22 or newer on macOS, Linux or Windows (x64/arm64). Published packages include the helper; building this checkout also requires Go 1.26 or newer. Provider support is listed in the [compatibility matrix](docs/compatibility.md).
 
 ## CLI demo
 

@@ -1,5 +1,5 @@
 import { collectGeminiStream } from "../../protocols/gemini.js";
-import { randomUUID } from "node:crypto";
+import { randomUUID, createHash, randomBytes } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 import { fail, ok } from "../../result.js";
 import type { Result } from "../../types.js";
@@ -7,6 +7,9 @@ import type { CredentialState, JsonValue, ProviderAdapter, ProviderContext } fro
 import { executeGemini } from "../../protocols/gemini.js";
 import { createOAuthSession, createPKCE } from "../../auth/oauth.js";
 import { quota, quotaJSON, record, number, percent, timestamp, window } from "../quota.js";
+import { antigravityUserAgent, clientVersion } from "../client-versions.js";
+import { prepareAntigravityRequest } from "./request.js";
+import { protocolError, requestBody } from "../../protocols/openai.js";
 
 const clientId = "1071006060591-tmhssin2h21lcre235vtolojh4g403ep.apps.googleusercontent.com";
 // Public installed-application client credentials from CLIProxyAPI, not an account secret.
@@ -14,12 +17,19 @@ const clientSecret = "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";
 const tokenURL = "https://oauth2.googleapis.com/token";
 const daily = "https://daily-cloudcode-pa.googleapis.com/v1internal:";
 const prod = "https://cloudcode-pa.googleapis.com/v1internal:";
-const userAgent = "antigravity/hub/2.9.1 darwin/arm64";
 type ObjectValue = Record<string, JsonValue>;
 const object = (value: unknown): ObjectValue =>
   value && typeof value === "object" && !Array.isArray(value) ? (value as ObjectValue) : {};
 const text = (value: unknown): string | null =>
   typeof value === "string" && value.trim() ? value : null;
+
+function stableSessionID(request: Record<string, any>): string {
+  const first = request.contents?.find(
+    (content: any) => content.role === "user" && content.parts?.[0]?.text,
+  );
+  const bytes = first ? createHash("sha256").update(first.parts[0].text).digest() : randomBytes(8);
+  return `-${bytes.readBigUInt64BE() & 0x7fffffffffffffffn}`;
+}
 
 async function json(
   context: ProviderContext,
@@ -41,6 +51,7 @@ async function json(
           /* Preserve the status-based error for malformed token errors. */
         }
       }
+      if (!response.body?.locked) await response.body?.cancel().catch(() => {});
       return fail(
         response.status === 401 || response.status === 403
           ? "auth-required"
@@ -69,7 +80,7 @@ function headers(token: string): Record<string, string> {
   return {
     authorization: `Bearer ${token}`,
     "content-type": "application/json",
-    "user-agent": userAgent,
+    "user-agent": antigravityUserAgent(),
   };
 }
 
@@ -101,7 +112,7 @@ async function discover(
     headers: headers(accessToken),
     body: JSON.stringify({ metadata: { ideType: "ANTIGRAVITY" } }),
   };
-  const load = await json(context, `${prod}loadCodeAssist`, loadRequest);
+  const load = await json(context, `${daily}loadCodeAssist`, loadRequest);
   if (!load.ok) {
     return load;
   }
@@ -118,12 +129,16 @@ async function discover(
         method: "POST",
         headers: {
           ...headers(accessToken),
-          "user-agent": `${userAgent} google-api-nodejs-client/10.3.0`,
+          "user-agent": `${antigravityUserAgent()} google-api-nodejs-client/10.3.0`,
           "x-goog-api-client": "gl-node/22.21.1",
         },
         body: JSON.stringify({
           tier_id: tier,
-          metadata: { ide_type: "ANTIGRAVITY", ide_version: "2.9.1", ide_name: "antigravity" },
+          metadata: {
+            ide_type: "ANTIGRAVITY",
+            ide_version: clientVersion("antigravity"),
+            ide_name: "antigravity",
+          },
         }),
       });
       if (!onboard.ok) {
@@ -132,7 +147,7 @@ async function discover(
       if (onboard.value.done === true) {
         projectId = project(object(onboard.value.response));
         if (!projectId) {
-          const reloaded = await json(context, `${prod}loadCodeAssist`, loadRequest);
+          const reloaded = await json(context, `${daily}loadCodeAssist`, loadRequest);
           if (!reloaded.ok) {
             return reloaded;
           }
@@ -223,6 +238,7 @@ export const antigravity: ProviderAdapter = {
       "responses",
       "count_tokens",
       "generateContent",
+      "interactions",
       "responses.compact",
     ],
     quota: true,
@@ -419,10 +435,128 @@ export const antigravity: ProviderAdapter = {
         { status: 401 },
       );
     }
+    if (
+      ["/v1/interactions", "/v1beta/interactions", "/v1beta1/interactions"].includes(
+        new URL(request.url).pathname,
+      )
+    ) {
+      if (request.method !== "POST") return protocolError("Unsupported Interactions method", 405);
+      const original = await requestBody(request);
+      if (original instanceof Response) return original;
+      if (
+        typeof original.model !== "string" ||
+        !original.model.trim() ||
+        !(typeof original.input === "string" || Array.isArray(original.input))
+      )
+        return protocolError("Antigravity Interactions requires model and input.");
+      if (original.stream !== undefined && typeof original.stream !== "boolean")
+        return protocolError("Interactions stream must be a boolean.");
+      for (const key of ["store", "background"])
+        if (original[key] !== undefined && typeof original[key] !== "boolean")
+          return protocolError(`Interactions ${key} must be a boolean.`);
+      if (original.previous_interaction_id)
+        return protocolError(
+          "Antigravity Interactions requires full input history; ID-only continuation is unavailable.",
+        );
+      if (original.store === true || original.background === true || original.agent !== undefined)
+        return protocolError(
+          "Antigravity Interactions does not provide stored/background agent jobs.",
+        );
+      if (!context.prepareAntigravityInteractions || !context.translateAntigravityInteractions)
+        return protocolError("Native Interactions translation is unavailable.", 503);
+      const signal = AbortSignal.any([request.signal, context.signal]);
+      const prepared = await context.prepareAntigravityInteractions(original, signal);
+      prepared.body.project = projectId;
+      let response = await context.fetch(
+        `${daily}${prepared.upstreamStream ? "streamGenerateContent?alt=sse" : "generateContent"}`,
+        { method: "POST", headers: headers(token), body: JSON.stringify(prepared.body), signal },
+      );
+      if (response.ok && !original.stream && prepared.upstreamStream)
+        response = await collectGeminiStream(response, signal);
+      return context.translateAntigravityInteractions(original, prepared.body, response, signal);
+    }
+    const sendPrepared = async (
+      body: Record<string, any>,
+      signal: AbortSignal,
+      action?: "count",
+      chat = false,
+    ): Promise<Response> => {
+      const combined = AbortSignal.any([signal, context.signal]);
+      const prepared = await context.prepareAntigravity!(body, action === "count", combined, chat);
+      if (action !== "count") {
+        prepared.body.project = projectId;
+        if (chat && body.stop !== undefined)
+          prepared.body.request.generationConfig = {
+            ...prepared.body.request.generationConfig,
+            stopSequences: Array.isArray(body.stop) ? body.stop : [body.stop],
+          };
+      }
+      const response = await context.fetch(
+        `${daily}${action === "count" ? "countTokens" : prepared.upstreamStream ? "streamGenerateContent?alt=sse" : "generateContent"}`,
+        {
+          method: "POST",
+          headers: headers(token),
+          body: JSON.stringify(prepared.body),
+          signal: combined,
+        },
+      );
+      return response.ok && !body.stream && prepared.upstreamStream
+        ? collectGeminiStream(
+            response,
+            combined,
+            Number(object(prepared.body.request?.generationConfig).candidateCount ?? 1),
+          )
+        : response;
+    };
     return executeGemini(
       request,
       async (body, signal, action) => {
+        if (context.prepareAntigravity) return sendPrepared(body, signal, action);
         const { model, stream, ...native } = body;
+        try {
+          prepareAntigravityRequest(
+            native,
+            String(model),
+            action === "count",
+            !context.cleanAntigravity,
+          );
+          if (context.cleanAntigravity && action !== "count") {
+            const cleaned = await context.cleanAntigravity(
+              native,
+              String(model),
+              AbortSignal.any([signal, context.signal]),
+            );
+            Object.assign(native, cleaned);
+          }
+        } catch (error) {
+          return protocolError(
+            error instanceof Error ? error.message : "Invalid Antigravity request",
+          );
+        }
+        if (action !== "count") {
+          // The native wrapper owns these fields; SDK metadata must not replace them.
+          delete native.safetySettings;
+          if (String(model).includes("claude")) {
+            native.toolConfig = {
+              ...object(native.toolConfig),
+              functionCallingConfig: {
+                ...object(object(native.toolConfig).functionCallingConfig),
+                mode: "VALIDATED",
+              },
+            };
+          } else if (native.generationConfig) {
+            const config = object(native.generationConfig);
+            delete config.maxOutputTokens;
+          }
+          if (!String(model).includes("image") && !native.sessionId) {
+            native.sessionId = stableSessionID(native);
+          }
+        } else {
+          delete native.sessionId;
+          delete native.safetySettings;
+          delete native.toolConfig;
+          delete native.labels;
+        }
         const collect =
           action !== "count" &&
           !stream &&
@@ -441,14 +575,26 @@ export const antigravity: ProviderAdapter = {
                     model,
                     userAgent: "antigravity",
                     requestType: String(model).includes("image") ? "image_gen" : "agent",
-                    requestId: randomUUID(),
+                    requestId: String(model).includes("image")
+                      ? `image_gen/${Date.now()}/${randomUUID()}/12`
+                      : `agent-${randomUUID()}`,
                     request: native,
                   },
             ),
           },
         );
-        return collect && response.ok ? collectGeminiStream(response, signal) : response;
+        return collect && response.ok
+          ? collectGeminiStream(
+              response,
+              signal,
+              Number(object(native.generationConfig).candidateCount ?? 1),
+            )
+          : response;
       },
+      true,
+      context.prepareAntigravity
+        ? (body, signal, action) => sendPrepared(body, signal, action, true)
+        : undefined,
       true,
     );
   },

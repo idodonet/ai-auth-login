@@ -315,7 +315,10 @@ test("AI Studio public token count uses the browser countTokens route without ge
       if (message.type !== "http_request") return;
       assert.match(message.payload.url, /gemini-test:countTokens$/);
       const body = JSON.parse(message.payload.body);
-      assert.equal(body.generateContentRequest.systemInstruction.parts[0].text, "system");
+      assert.equal(body.systemInstruction.parts[0].text, "system");
+      assert.equal(body.generateContentRequest, undefined);
+      assert.equal(body.generationConfig, undefined);
+      assert.equal(body.tools, undefined);
       browser.send(
         JSON.stringify({
           id: message.id,

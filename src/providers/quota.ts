@@ -1,4 +1,5 @@
 import { fail, ok } from "../result.js";
+import { discardResponse } from "../http.js";
 import type { Quota, QuotaWindow, Result } from "../types.js";
 import type { ProviderContext } from "./contract.js";
 
@@ -45,7 +46,8 @@ export async function quotaJSON(
       signal: context.signal,
       redirect: "error",
     });
-    if (!response.ok)
+    if (!response.ok) {
+      await discardResponse(response);
       return fail(
         response.status === 401 || response.status === 403
           ? "auth-required"
@@ -55,6 +57,7 @@ export async function quotaJSON(
         `Quota request failed (${response.status}).`,
         response.status === 429 || response.status >= 500,
       );
+    }
     let value: unknown;
     try {
       value = await response.json();

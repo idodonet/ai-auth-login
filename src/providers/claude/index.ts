@@ -1,8 +1,13 @@
+import { reasoningPrefix, compactionPrefix } from "../../protocols/capsules.js";
+import { requestBody } from "../../protocols/openai.js";
 import { ok, fail } from "../../result.js";
 import type { Result } from "../../types.js";
 import type { ProviderAdapter, CredentialState, ProviderContext, JsonValue } from "../contract.js";
 import { executeAnthropic } from "../../protocols/anthropic.js";
 import { createPKCE, createOAuthSession } from "../../auth/oauth.js";
+import { randomBytes } from "node:crypto";
+import { oauthHeaders } from "./request.js";
+import { claudeResponse } from "./native.js";
 import {
   quota,
   quotaJSON,
@@ -26,6 +31,11 @@ const controlHeaders = {
 };
 const text = (value: unknown): string | null =>
   typeof value === "string" && value.trim() ? value : null;
+// Same canonical lowercase 64-hex format as Claude's upstream credential pool.
+const deviceId = (value: unknown): string => {
+  const normalized = typeof value === "string" ? value.trim().toLowerCase() : "";
+  return /^[a-f0-9]{64}$/.test(normalized) ? normalized : randomBytes(32).toString("hex");
+};
 const record = (value: unknown): Record<string, unknown> =>
   value !== null && typeof value === "object" && !Array.isArray(value)
     ? (value as Record<string, unknown>)
@@ -50,6 +60,7 @@ async function jsonRequest(
           return fail("auth-required", "Claude authorization has expired or been revoked.");
         }
       }
+      if (!response.body?.locked) await response.body?.cancel().catch(() => {});
       return fail(
         response.status === 401 || response.status === 403
           ? "auth-required"
@@ -100,6 +111,7 @@ async function tokenState(
     expiresAt: new Date(Date.now() + expires * 1000).toISOString(),
     accountId: text(account.uuid) ?? text(previous?.credentials.accountId),
     email: text(account.email_address) ?? text(previous?.credentials.email),
+    clientDeviceId: deviceId(previous?.credentials.clientDeviceId),
   };
   return ok({
     provider: "claude",
@@ -225,12 +237,18 @@ export const claude: ProviderAdapter = {
     if (!text(state.credentials.accessToken)) {
       return fail("auth-required", "Claude login is required.");
     }
+    const canonicalDeviceId = deviceId(state.credentials.clientDeviceId);
+    if (canonicalDeviceId !== state.credentials.clientDeviceId)
+      state = {
+        ...state,
+        credentials: { ...state.credentials, clientDeviceId: canonicalDeviceId },
+      };
     const expiresAt = Date.parse(String(state.credentials.expiresAt));
     if (options?.forceRefresh || !Number.isFinite(expiresAt) || expiresAt <= Date.now() + 60_000) {
       if (!text(state.credentials.refreshToken)) {
         return fail("auth-required", "Claude login has expired.");
       }
-      return tokenState(
+      const refreshed = await tokenState(
         {
           client_id: clientId,
           grant_type: "refresh_token",
@@ -240,8 +258,19 @@ export const claude: ProviderAdapter = {
         context,
         state,
       );
+      if (!refreshed.ok) return refreshed;
+      state = refreshed.value;
+      if (
+        text(state.credentials.accountId) ||
+        !String(state.credentials.accessToken).includes("sk-ant-oat")
+      )
+        return refreshed;
     }
-    if (options?.validate === false) {
+    if (
+      options?.validate === false &&
+      (text(state.credentials.accountId) ||
+        !String(state.credentials.accessToken).includes("sk-ant-oat"))
+    ) {
       return ok(state);
     }
     const profile = await jsonRequest(
@@ -258,7 +287,15 @@ export const claude: ProviderAdapter = {
     if (!profile.ok) {
       return profile;
     }
-    return ok(state);
+    const accountId = text(record(profile.value.account).uuid);
+    return ok({
+      ...state,
+      credentials: {
+        ...state.credentials,
+        ...(accountId ? { accountId } : {}),
+        clientDeviceId: deviceId(state.credentials.clientDeviceId),
+      },
+    });
   },
   async getAccount(state, context) {
     if (text(state.credentials.apiKey)) {
@@ -343,21 +380,85 @@ export const claude: ProviderAdapter = {
     return ok(models);
   },
   async execute(request, state, context) {
-    return executeAnthropic(request, async (body, signal, action) => {
-      const headers = new Headers({
+    if (
+      request.method === "POST" &&
+      new URL(request.url).pathname === "/v1/responses" &&
+      context.responsesHTTP
+    ) {
+      const body = await requestBody(request.clone());
+      if (body instanceof Response) return body;
+      const legacy = body.input?.some?.(
+        (item: any) =>
+          typeof item?.encrypted_content === "string" &&
+          [reasoningPrefix, compactionPrefix].some((prefix) =>
+            item.encrypted_content.startsWith(prefix),
+          ),
+      );
+      if (!legacy) return context.responsesHTTP(request, state);
+    }
+    const send = async (
+      body: Record<string, any>,
+      signal: AbortSignal,
+      action?: "count",
+      chat = false,
+    ): Promise<Response> => {
+      if (
+        context.prepareClaude &&
+        (action !== "count" || String(state.credentials.accessToken).includes("sk-ant-oat"))
+      ) {
+        const combined = AbortSignal.any([signal, context.signal]);
+        const path = new URL(request.url).pathname;
+        let prepared;
+        try {
+          prepared = await context.prepareClaude(
+            body,
+            state,
+            request.headers,
+            action === "count",
+            path.startsWith("/v1/messages"),
+            combined,
+            chat,
+          );
+        } catch (error) {
+          const status = (error as { status?: number }).status;
+          if (status && status >= 400 && status < 500)
+            return Response.json(
+              {
+                error: {
+                  message: error instanceof Error ? error.message : "Invalid Claude request",
+                  type: "invalid_request_error",
+                },
+              },
+              { status },
+            );
+          throw error;
+        }
+        const response = await context.fetch(prepared.url!, {
+          method: "POST",
+          headers: prepared.headers,
+          wireHeaders: prepared.headers,
+          body: prepared.body,
+          signal: combined,
+          redirect: "error",
+        } as RequestInit);
+        return action === "count"
+          ? response
+          : claudeResponse(response, prepared, body.stream === true, combined);
+      }
+      let headers = new Headers({
         "content-type": "application/json",
         "anthropic-version": "2023-06-01",
       });
       if (text(state.credentials.apiKey)) {
         headers.set("x-api-key", String(state.credentials.apiKey));
       } else {
-        headers.set("Authorization", `Bearer ${state.credentials.accessToken}`);
-        headers.set(
-          "anthropic-beta",
-          "claude-code-20250219,oauth-2025-04-20,interleaved-thinking-2025-05-14",
-        );
-        headers.set("User-Agent", "claude-cli/2.1.280 (external, cli)");
-        headers.set("x-app", "cli");
+        headers = oauthHeaders(body, state, request.headers, action === "count");
+      }
+      if (text(state.credentials.apiKey)) {
+        headers.set("Accept", "application/json");
+        headers.set("User-Agent", request.headers.get("user-agent") ?? "ai-auth-login");
+        const beta = request.headers.get("anthropic-beta");
+        if (beta) headers.set("anthropic-beta", beta);
       }
       return context.fetch(
         `https://api.anthropic.com/v1/messages${action === "count" ? "/count_tokens" : ""}`,
@@ -369,11 +470,19 @@ export const claude: ProviderAdapter = {
           redirect: "error",
         },
       );
-    });
+    };
+    return executeAnthropic(
+      request,
+      send,
+      context.prepareClaude
+        ? (body, signal, action) => send(body, signal, action, true)
+        : undefined,
+    );
   },
 };
 
 const models = [
+  { id: "claude-haiku-5-5", object: "model", created: 1790553600, owned_by: "anthropic" },
   {
     id: "claude-haiku-4-5-20251001",
     object: "model",

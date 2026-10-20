@@ -1,9 +1,38 @@
 # SDK reference
 
 A TypeScript package that owns provider login state and returns an OpenAI SDK
-client backed by an in-process transport. Requires Node.js 22 or newer.
-The SDK transport opens no HTTP port. OAuth callback requirements and the
-AI Studio WebSocket relay are separate provider-specific resources.
+client. Requires Node.js 22 or newer. The SDK opens no HTTP port; OAuth callback
+listeners and the AI Studio WebSocket relay are separate resources.
+
+Default provider HTTP uses a bundled native helper linked to the pinned
+CLIProxyAPI Go implementation. Claude request preparation uses its original
+executor, including signing, cache controls, system transformations, feature
+betas and tool aliases. The prepared signed bytes are sent without reserializing.
+The helper uses the upstream provider-specific HTTP/TLS clients, including
+Claude's custom inference and OAuth transports, Codex uTLS, Antigravity HTTP/1.1,
+and Devin compression policy. Other providers retain Go HTTP/2 negotiation.
+
+The helper communicates through private stdio, with bounded streaming frames and
+up to eight session-owned workers. Cancellation terminates the active worker;
+logout and close release workers. This does not replace global fetch. Standard
+Go environment proxy handling (`HTTPS_PROXY`, `HTTP_PROXY`, `NO_PROXY`) applies.
+An explicit session or SDK `fetch` replaces network transport, while Claude body
+preparation and Antigravity schema cleanup still use the helper. AI Studio's
+browser companion continues to use browser fetch.
+
+Published packages bundle macOS, Linux and Windows binaries for x64 and arm64;
+consumers do not need Go. Building from a checkout requires Go 1.26 or newer and
+module-download access on the first build. `npm run build:native` builds the host
+binary; packing builds all six targets. Other architectures and environments
+that prohibit child processes are not supported by the default transport.
+
+SDK `timeout` covers the entire operation, including stream consumption and
+continuation attempts. Its default is ten minutes; session metadata operations
+also have a ten-minute deadline. Automatic retries do not extend that deadline.
+Antigravity and xAI client-version refreshes use public metadata, a ten-second
+deadline, and the pinned fallback version while refresh runs. Refresh is lazy
+on default-transport activity, without a perpetual background timer. Custom
+fetch implementations retain the cached or fallback version.
 
 ```ts
 import { ProviderSession } from "ai-auth-login";
@@ -65,6 +94,7 @@ await session.connect("vertex", {
   serviceAccount: serviceAccountJSON,
   project: "your-project",
   location: "us-central1",
+  interactions: true, // Optional Vertex native Interactions support.
 });
 // Device login:
 const device = await session.beginAuth("kimi", { method: "device" });
@@ -119,8 +149,9 @@ retry loop is required. If the upstream closes without a completion marker, the
 package keeps delivered text, waits briefly, and sends a new request containing
 the original input, partial assistant answer and a continuation instruction.
 Responses output is combined into one event timeline and final response. After
-recovery, the final Responses ID belongs to the last upstream request; retrieving
-that ID returns its individual output, rather than the combined local output.
+recovery, the final Responses ID belongs to the last upstream request. Local replay
+stores the combined completed output; remote retrieval of that ID, where supported,
+returns the individual upstream result.
 
 The default budget is three additional requests, with one-, two-, and four-second delays.
 Set `createSDK({ streamRetries: 0 })` to disable recovery, or supply another
@@ -231,10 +262,36 @@ if (created.ok) {
     body: { contents: [{ role: "user", parts: [{ text: "Hello" }] }] },
   });
   // Gemini Interactions uses /../v1beta/interactions.
+  // Vertex also exposes native Interactions after connect({ interactions: true, ... }):
+  await created.value.post("/interactions", {
+    body: { model: "your-gemini-model", input: "Hello" },
+  });
+  // Antigravity exposes the same path as a GenerateContent protocol bridge:
+  await created.value.post("/interactions", {
+    body: { model: "your-model", input: "Hello", store: false },
+  });
 }
 ```
 
 These routes use the connected provider's native payload and response format.
+Vertex native Interactions supports API keys and service accounts. It uses
+the global `v1beta1` endpoint even when GenerateContent uses a regional location;
+an API-key connection may optionally include `project`. Streaming adds `?alt=sse`
+and requires `body.stream: true` plus the low-level SDK request's `stream: true`
+option. The default API revision is `2026-05-20`; an explicit `Api-Revision`
+request header is forwarded. Ordinary Chat, Responses and count requests keep
+their GenerateContent/CountTokens routes. The opt-in flag persists in saved state.
+Antigravity's bridge uses the pinned Go request and response translators and
+supports native Interactions JSON/SSE, tools, signed thinking and supported
+embedded media. Pass full input history, including returned steps/signatures,
+or a `previous_interaction_id` saved by local replay in the same scope. With
+replay disabled, this bridge still requires full input history. Stored/background
+agent jobs fail explicitly. Stream response translation owns a separate native
+worker and releases the upstream reader on completion/cancellation; it does not
+consume an additional slot from the HTTP worker pool. Like other native routes,
+this route does not automatically retry interrupted generations.
+Blocked Antigravity Interactions prompts surface as explicit `content_filter`
+errors. A blocked stream terminates without waiting for its HTTP connection to end.
 Unsupported paths fail explicitly. Preserve full Responses output items when
 continuing a translated conversation, including reasoning `encrypted_content`
 and function-call `thought_signature`; display summaries cannot replace signed
@@ -242,10 +299,88 @@ native thinking. Claude/Antigravity also implement `responses.compact()` and
 Responses `compaction_trigger` input. Compact creates a summary, so context can
 lose detail. Codex/xAI compact forwards to the upstream's native API.
 
+## Durable conversation and reasoning replay
+
+Replay is enabled inside `ProviderSession` by default. Completed Chat, Responses,
+native Messages, GenerateContent and Interactions turns are saved atomically in
+local files, including opaque reasoning items, signed thinking blocks and tool
+signatures exposed by those protocols. Matching full histories regain missing
+state only when the account, model, conversation scope, visible prefix and tool
+schemas match. Existing caller-supplied reasoning wins. Tool arguments/results
+are treated as opaque data. Interrupted or failed streams are not committed.
+
+Responses `previous_response_id` and Interactions `previous_interaction_id` can
+use locally completed history after recreating the session or restarting the
+process. The package expands that history before provider dispatch. Unknown,
+expired, oversized or differently scoped IDs fail with HTTP 409; supply full
+history instead. This is local continuation storage, not upstream retrieval,
+delete/background-job support. Remote conversations created outside this package
+are not imported automatically.
+
+```ts
+const session = new ProviderSession({
+  state: savedState,
+  // Optional; without this, the user's local data directory is used.
+  replay: { directory: "/application/private/replay", ttlMs: 3_600_000, maxEntries: 1024 },
+});
+const client = await session.createSDK({ conversationId: "customer-42/thread-7" });
+```
+
+Use a stable `conversationId` for a shared account serving independent users or
+threads, and reuse it after restart. Session/conversation headers can also supply
+scope. Without an explicit scope, exact histories and response IDs are isolated
+by account, model and protocol. Separate protocols do not share ID namespaces.
+Credential refresh retains stable account identity; switching accounts does not
+reuse another account's state.
+
+Defaults: one-hour retention, 1024 records shared between history/ID entries,
+4 MiB per record and 512 history items. Streams also have a 4 MiB capture budget.
+Oversized turns still work but are not persisted. Files contain conversation and
+reasoning content; newly created directories/files use 0700/0600 permissions on
+POSIX and are not encrypted. The default directory is
+`$XDG_DATA_HOME/ai-auth-login/replay`, or `~/.local/share/ai-auth-login/replay`;
+Windows uses `%LOCALAPPDATA%/ai-auth-login/replay`. Storage failures are explicit
+and suppress SDK HTTP retries, so a failed save does not regenerate a completed
+operation. `replay: false` disables local persistence and restoration, retaining
+caller-owned/native protocol behavior. Logout closes runtime resources; durable
+records remain until expiry/eviction. Filesystem retention cleanup runs on writes.
+
+## Managed Responses execution
+
+With the default native transport, ordinary SDK Codex/xAI Chat and Responses
+requests use the pinned original Go WebSocket executors. The package owns reuse,
+turn serialization, stale-connection reconnect and HTTP fallback when startup
+returns an unsupported-upgrade status (404/405/426/501). Authentication and quota
+errors do not trigger HTTP fallback. Once a stream starts, transport fallback
+never repeats the operation. The existing three-attempt safe text-continuation
+policy still applies; it cannot resume a hidden generation or replay tool work.
+
+```ts
+const client = await session.createSDK({
+  conversationId: "thread-7", // Reuse this SDK or identity for connection reuse.
+  responsesTransport: "auto", // default; "http" or strict "websocket" also available
+});
+```
+
+The worker pool holds at most 32 managed conversations per session. Idle workers
+expire after five minutes; active turns share the SDK deadline and cancellation.
+Close/logout/account replacement release workers. A cancellation midway through
+a turn discards its socket; the next turn reconnects with full supplied/restored
+history. SDK counters count managed executions, including continuation attempts;
+internal executor reconnect/fallback handshakes are not separate counter entries.
+Other HTTP endpoints and providers retain their established transport. A custom
+`fetch` keeps HTTP execution in `auto` mode; strict managed WebSockets require the
+package's native transport. The raw socket API below remains available for callers
+that want to own native events and reconnection themselves.
+
 ## Responses WebSocket
 
 ```ts
-const connected = await session.openResponsesSocket({ signal });
+const connected = await session.openResponsesSocket({
+  signal,
+  // Optional provider conversation/turn metadata; credentials remain session-owned.
+  headers: { "session-id": "your-conversation-id" },
+});
 if (connected.ok) {
   const socket = connected.value;
   socket.on("message", (data) => console.log(JSON.parse(data.toString())));
@@ -264,10 +399,38 @@ if (connected.ok) {
 }
 ```
 
-This Node.js `ws` connection supports Codex and xAI native Responses events.
-Opening returns structured errors; later socket errors/events use `ws` listeners.
-It is separate from OpenAI SDK HTTP streaming and is excluded from HTTP request
-counters. Reconnection and native request payloads belong to the caller.
+The returned Node.js `ws` object supports Codex and xAI native Responses events.
+Its provider connection runs through the bundled Go/Gorilla transport, matching
+CLIProxyAPI's TLS, proxy, upgrade and compression policy. Private stdio connects
+the object to Go; no listening port is opened. Compression is negotiated upstream
+for reads, with writes uncompressed. Text/binary, ping/pong and close reasons are
+preserved. Socket workers are separate from the HTTP worker pool.
+
+Opening returns structured errors; later errors/events use `ws` listeners. The
+handshake deadline is 30 seconds. Codex has the upstream five-minute per-message
+read deadline; xAI has no synthetic read deadline. Established sockets do not
+inherit the ten-minute metadata deadline. Caller signals and session lifecycle
+still cancel them. An HTTP `fetch` override does not replace WebSocket transport.
+
+The optional headers forward Codex session/beta/turn metadata or xAI conversation
+identity. Authorization/account identity stay credential-owned, and Codex applies
+the pinned default configured UA/originator policy after header selection.
+The raw socket is separate from SDK HTTP streaming and HTTP counters. Native
+message payloads and reconnection belong to the caller; messages are not replayed
+silently after a disconnect.
 
 xAI `audio.speech.create()` supports mp3, wav and pcm, and maps OpenAI voice names
 to Grok voice IDs. Binary audio, upstream errors and cancellation are preserved.
+
+Native Messages, GenerateContent and Interactions streams also release their
+reader at a protocol terminal event rather than waiting for HTTP EOF, including
+when local replay is disabled. Incomplete/invalid tool argument state is not
+committed to replay. Per-request `session-id`, `session_id` and `x-grok-conv-id`
+headers override the SDK conversation default consistently for both replay and
+managed execution.
+
+Claude uses a pooled HTTP transport, not provider WebSockets. A completed HTTP
+connection can be reused if the response was drained; cancellation/truncation may
+close it. Antigravity follows CLIProxyAPI's default short HTTP connection policy
+with idle pooling disabled. This package does not expose the Go server's optional
+Antigravity connection-pool configuration.

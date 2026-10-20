@@ -108,7 +108,7 @@ test("xAI OAuth requests use CLI proxy and required headers", async () => {
       assert.equal(url, "https://cli-chat-proxy.grok.com/v1/responses");
       const headers = new Headers(init?.headers);
       assert.equal(headers.get("authorization"), "Bearer oauth");
-      assert.equal(headers.get("x-grok-client-version"), "1.0.44");
+      assert.equal(headers.get("x-grok-client-version"), "1.0.46");
       assert.equal(headers.get("X-XAI-Token-Auth"), "xai-grok-cli");
       return Response.json({ object: "response", output: [] });
     }),

@@ -1,4 +1,5 @@
 import { ok, fail } from "../../result.js";
+import { discardResponse } from "../../http.js";
 import type { ProviderAdapter, CredentialState, ProviderContext } from "../contract.js";
 import type { ConnectCredentials, Model } from "../../types.js";
 import { geminiCountBody, executeGemini, executeInteractions } from "../../protocols/gemini.js";
@@ -68,10 +69,31 @@ const makeGemini = (interactions: boolean): ProviderAdapter => {
     },
     listModels: discover,
     execute(request, state, context) {
-      const send = async (body: Record<string, unknown>, signal: AbortSignal, action?: "count") => {
+      const send = async (
+        body: Record<string, any>,
+        signal: AbortSignal,
+        action?: "count",
+        chat = false,
+      ) => {
+        const requestedStream = body.stream === true;
+        const stop = body.stop;
+        if (context.prepareBody)
+          body = await context.prepareBody(
+            interactions && action !== "count" ? "gemini-interactions" : "gemini",
+            body,
+            chat ? "chat" : "",
+            action === "count",
+            signal,
+          );
+        // stop is supported by this SDK even though the pinned Chat translator omits it.
+        if (chat && action !== "count" && stop !== undefined)
+          body.generationConfig = {
+            ...body.generationConfig,
+            stopSequences: Array.isArray(stop) ? stop : [stop],
+          };
         const model = String(body.model);
         const { model: _, stream: streamValue, ...payload } = body;
-        const stream = streamValue === true;
+        const stream = requestedStream;
         const endpoint =
           interactions && action !== "count"
             ? "interactions"
@@ -81,17 +103,32 @@ const makeGemini = (interactions: boolean): ProviderAdapter => {
           headers: {
             "x-goog-api-key": String(state.credentials.apiKey),
             "content-type": "application/json",
-            ...(interactions ? { "Api-Revision": "2026-05-20" } : {}),
+            ...(interactions && action !== "count"
+              ? { "Api-Revision": request.headers.get("api-revision") || "2026-05-20" }
+              : {}),
           },
           body: JSON.stringify(
-            action === "count" ? geminiCountBody(model, payload) : interactions ? body : payload,
+            (!interactions || action === "count") && context.prepareBody
+              ? { ...payload, model }
+              : action === "count"
+                ? geminiCountBody(model, payload)
+                : interactions
+                  ? body
+                  : payload,
           ),
           signal,
         });
       };
       return interactions && !new URL(request.url).pathname.endsWith("count_tokens")
         ? executeInteractions(request, send)
-        : executeGemini(request, send);
+        : executeGemini(
+            request,
+            send,
+            false,
+            context.prepareBody
+              ? (body, signal, action) => send(body, signal, action, true)
+              : undefined,
+          );
     },
   };
 };
@@ -110,6 +147,7 @@ async function discover(state: CredentialState, context: ProviderContext) {
         signal: context.signal,
       });
       if (!response.ok) {
+        await discardResponse(response);
         return fail(
           response.status === 401 || response.status === 403
             ? "auth-required"

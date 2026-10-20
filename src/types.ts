@@ -18,12 +18,30 @@ export type Provider =
 export type ProviderInput = Provider | "kimi.ai" | "kimi.com";
 /** Opaque JSON text containing secrets. Persist without inspecting it. */
 export type SavedState = string;
+export interface ReplayOptions {
+  /** Defaults to the user's local data directory under ai-auth-login/replay. */
+  directory?: string;
+  /** Completed state retention. Default one hour. */
+  ttlMs?: number;
+  /** Maximum stored records (history and ID records share this bound). Default 1024. */
+  maxEntries?: number;
+}
+export interface SessionOptions {
+  state?: SavedState;
+  fetch?: typeof globalThis.fetch;
+  /** Durable completed conversation/reasoning replay is enabled by default. */
+  replay?: ReplayOptions | false;
+}
 export type SDKOptions = Omit<
   ClientOptions,
   "apiKey" | "adminAPIKey" | "baseURL" | "provider" | "dataResidency" | "workloadIdentity"
 > & {
   /** Additional requests after an unexpectedly interrupted text stream. Default: 3; 0 disables. */
   streamRetries?: number;
+  /** Stable caller-owned conversation identity for replay and managed socket reuse. */
+  conversationId?: string;
+  /** Codex/xAI Responses transport. Auto reuses sockets and permits HTTP upgrade fallback. */
+  responsesTransport?: "auto" | "http" | "websocket";
 };
 export type ErrorCode =
   | "invalid-state"
@@ -126,6 +144,8 @@ export type ConnectCredentials =
       baseURL?: string;
       project?: string;
       location?: string;
+      /** Vertex only: enable native Interactions requests alongside GenerateContent. */
+      interactions?: boolean;
       headers?: Record<string, string>;
     }
   | {
@@ -133,6 +153,8 @@ export type ConnectCredentials =
       serviceAccount: string | Record<string, unknown>;
       project?: string;
       location?: string;
+      /** Vertex only: enable native Interactions requests alongside GenerateContent. */
+      interactions?: boolean;
     }
   | { kind: "relay"; url?: string; token?: string };
 export type Model = OpenAI.Model;

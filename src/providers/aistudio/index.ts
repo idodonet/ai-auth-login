@@ -351,7 +351,10 @@ export function createProvider(): ProviderAdapter {
           const url = new URL("https://generativelanguage.googleapis.com/v1beta/models");
           if (pageToken) url.searchParams.set("pageToken", pageToken);
           const response = await relayFetch(url, { signal: context.signal });
-          if (!response.ok) return fail("provider-error", "AI Studio model discovery failed.");
+          if (!response.ok) {
+            await response.body?.cancel().catch(() => {});
+            return fail("provider-error", "AI Studio model discovery failed.");
+          }
           const data = (await response.json()) as {
             models?: { name?: unknown; supportedGenerationMethods?: unknown }[];
             nextPageToken?: unknown;
@@ -387,8 +390,23 @@ export function createProvider(): ProviderAdapter {
       }
     },
     async execute(request, _state, context) {
-      return executeGemini(request, async (body, signal, action) => {
-        const { model, stream, ...payload } = body;
+      const send = async (
+        body: Record<string, any>,
+        signal: AbortSignal,
+        action?: "count",
+        chat = false,
+      ): Promise<Response> => {
+        const stream = body.stream === true;
+        if (context.prepareBody)
+          body = await context.prepareBody(
+            "aistudio",
+            body,
+            chat ? "chat" : "",
+            action === "count",
+            signal,
+          );
+        const { model, stream: _, ...payload } = body;
+        if (context.prepareBody) payload.model = model;
         const config = payload.generationConfig as
           { thinkingConfig?: { thinkingLevel?: unknown } } | undefined;
         const level = config?.thinkingConfig?.thinkingLevel;
@@ -406,11 +424,23 @@ export function createProvider(): ProviderAdapter {
           {
             method: "POST",
             headers: { "Content-Type": "application/json" },
-            body: JSON.stringify(action === "count" ? geminiCountBody(model, payload) : payload),
+            body: JSON.stringify(
+              action === "count" && !context.prepareBody
+                ? geminiCountBody(model, payload)
+                : payload,
+            ),
             signal: AbortSignal.any([signal, context.signal]),
           },
         );
-      });
+      };
+      return executeGemini(
+        request,
+        send,
+        false,
+        context.prepareBody
+          ? (body, signal, action) => send(body, signal, action, true)
+          : undefined,
+      );
     },
     async close() {
       for (const item of [...pending.values()]) {

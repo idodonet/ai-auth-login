@@ -51,7 +51,10 @@ test("single-flight refresh emits once and old refresh cannot restore logged-out
     });
   };
   try {
-    const session = new ProviderSession({ state: encodeState(state(true)) });
+    const session = new ProviderSession({
+      state: encodeState(state(true)),
+      fetch: globalThis.fetch,
+    });
     let events = 0;
     session.onStateChange(() => {
       events++;
@@ -66,7 +69,7 @@ test("single-flight refresh emits once and old refresh cannot restore logged-out
     assert.equal(events, 1);
     assert.equal(JSON.parse(session.exportState()!).credentials.access_token, "new");
     await session.close();
-    const late = new ProviderSession({ state: encodeState(state(true)) });
+    const late = new ProviderSession({ state: encodeState(state(true)), fetch: globalThis.fetch });
     const pending = late.checkAuth();
     await late.logout();
     resolve(Response.json({ access_token: "too-late", expires_in: 3600 }));
@@ -101,8 +104,11 @@ test("SDK models use adapter discovery; supplied fetch, auth ownership and SDK g
   if (!made.ok) {
     return;
   }
+  const beforeModels = requests.length;
   const models = await made.value.models.list();
-  assert.equal(models.data[0]?.id, "test-model");
+  assert.ok(models.data.some((model) => model.id === "gpt-6.1-sol"));
+  assert.ok(models.data.some((model) => model.id === "gpt-image-2"));
+  assert.equal(requests.length, beforeModels);
   assert.equal(session.getStats().requestsSent, 0);
   await made.value.responses.create(
     { model: "test-model", input: "hello" },

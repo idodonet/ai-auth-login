@@ -1,24 +1,29 @@
 # Compatibility and verification
 
-Reference: [CLIProxyAPI](https://github.com/router-for-me/CLIProxyAPI) commit
-`d318bcc3afb9ea8782862f5e8cdb541afdc9dfa5`.
-This is a TypeScript port of provider behavior, not a wrapper launching its Go
-server. Go plugins are not loaded. Model catalog availability does not guarantee
+Reference: CLIProxyAPI v8.0.36, [upstream source](https://github.com/router-for-me/CLIProxyAPI) commit
+`20c9095cac089c6a8e40554debe4dd8a19d4c14f`.
+The TypeScript SDK uses a bundled native helper for pinned upstream transports,
+Claude, Kimi, Meta, Gemini and Vertex request preparation and Antigravity schema cleanup. It does not launch
+the Go HTTP server or load Go plugins. Model catalog availability does not guarantee
 that a given account can use every listed model.
+The [request parity audit](request-parity.md) records the compared source paths,
+implemented corrections, and scope and verification limits.
+The [server feature gap report](server-feature-gaps.md) distinguishes remaining
+provider protocol gaps from multi-account server features.
 
-| Provider                     | Connection                       | Model discovery | SDK routes                                                | Numeric quota |
-| ---------------------------- | -------------------------------- | --------------- | --------------------------------------------------------- | ------------- |
-| Codex                        | Callback, device, API key        | Live            | Chat, Responses/compact/WebSocket, image generation/edits | Implemented   |
-| Claude                       | Callback, API key                | Catalog         | Chat, Responses/compact, native Messages/count            | OAuth         |
-| Antigravity                  | Callback                         | Live            | Chat, Responses/compact, native GenerateContent           | Implemented   |
-| Kimi / Kimi AI               | Device, API key                  | Catalog         | Chat, Responses, native Messages/count                    | Implemented   |
-| xAI                          | Device, API key                  | Catalog         | Chat, Responses/compact/WebSocket, speech, images, videos | OAuth billing |
-| Devin                        | Browser/manual callback, API key | Catalog         | Chat, Responses                                           | Implemented   |
-| Meta                         | Device, API key                  | Catalog         | Chat, Responses                                           | Device login  |
-| Gemini / Gemini Interactions | API key                          | Live            | Chat, Responses, native GenerateContent/Interactions      | Unsupported   |
-| Vertex                       | Service account, API key         | Catalog         | Chat, Responses, native GenerateContent                   | Unsupported   |
-| AI Studio                    | Owned browser WebSocket relay    | Live            | Chat, Responses, native GenerateContent                   | Unsupported   |
-| OpenAI-compatible            | API key and base URL             | Live            | Native HTTP passthrough                                   | Unsupported   |
+| Provider                     | Connection                       | Model discovery | SDK routes                                                   | Numeric quota |
+| ---------------------------- | -------------------------------- | --------------- | ------------------------------------------------------------ | ------------- |
+| Codex                        | Callback, device, API key        | Live            | Chat, Responses/compact/WebSocket, image generation/edits    | Implemented   |
+| Claude                       | Callback, API key                | Catalog         | Chat, Responses/compact, native Messages/count               | OAuth         |
+| Antigravity                  | Callback                         | Live            | Chat, Responses/compact, GenerateContent/Interactions bridge | Implemented   |
+| Kimi / Kimi AI               | Device, API key                  | Catalog         | Chat, Responses, native Messages/count                       | Implemented   |
+| xAI                          | Device, API key                  | Catalog         | Chat, Responses/compact/WebSocket, speech, images, videos    | OAuth billing |
+| Devin                        | Browser/manual callback, API key | Catalog         | Chat, Responses                                              | Implemented   |
+| Meta                         | Device, API key                  | Catalog         | Chat, Responses                                              | Device login  |
+| Gemini / Gemini Interactions | API key                          | Live            | Chat, Responses, native GenerateContent/Interactions         | Unsupported   |
+| Vertex                       | Service account, API key         | Catalog         | Chat, Responses, native GenerateContent/Interactions         | Unsupported   |
+| AI Studio                    | Owned browser WebSocket relay    | Live            | Chat, Responses, native GenerateContent                      | Unsupported   |
+| OpenAI-compatible            | API key and base URL             | Live            | Native HTTP passthrough                                      | Unsupported   |
 
 All rows expose `models`. Responses on non-Responses providers use protocol
 translation, not native OpenAI server-side storage. The generic adapter passes
@@ -55,29 +60,47 @@ a guarantee that every OpenAI video operation is available.
 native Messages token-count endpoint; Gemini/Interactions, Vertex, Antigravity
 and AI Studio use native Gemini counting. Codex, xAI, Meta, Devin and generic
 OpenAI-compatible connections use an explicitly marked local BPE estimate.
-Estimates exclude media tokens and protocol overhead. Gemini counts containing
-system instructions/tools use the documented
-[`generateContentRequest`](https://ai.google.dev/api/tokens) envelope.
+Estimates exclude media tokens and protocol overhead. The default Gemini,
+Gemini Interactions and Vertex
+preparation follows the pinned executor's count request: it removes tools,
+generation configuration and safety settings and preserves system instructions.
+It therefore does not promise to count tool-definition overhead. The browser
+relay retains its GenerateContent count envelope handling.
 
 Native provider routes preserve provider JSON: Claude/Kimi Messages and
 Messages/count_tokens; Gemini, Vertex, Antigravity and AI Studio
 GenerateContent/StreamGenerateContent/CountTokens; Gemini Interactions uses
 `/v1beta/interactions`. These native entry points are provider-specific, not a
 universal conversion of every native protocol into every other provider.
+Vertex native Interactions is opt-in with `interactions: true` when connecting;
+it accepts `/v1/interactions` and `/v1beta1/interactions`, and is separate from
+ordinary Chat/Responses routing. Native Interactions input IDs are normalized
+by the original pinned Gemini/Vertex executors.
+Antigravity now accepts native Interactions at the same paths through a pinned
+Go translation bridge to GenerateContent. It supports full input history and locally persisted ID-only restoration.
+Stored/background jobs and agent execution remain unsupported.
 
 Claude/Antigravity compact summarizes history into a CPA-compatible continuation
 capsule; it preserves tool history and prevents the summary turn from calling
 tools. It can lose detail as any summary can. Its fixed CPA encryption key is
 wire encoding, not a confidentiality or authorization boundary. Explicit compact
 is non-stream; a Responses `compaction_trigger` can return streamed completion
-events. Codex/xAI compact is native upstream passthrough. xAI speech maps SDK
+events. Codex/xAI compact uses native upstream request preparation. xAI speech maps SDK
 voices/formats to native TTS and preserves binary audio. Both xAI compact and
 speech use the official API, including OAuth connections.
 
 `openResponsesSocket()` connects native Responses events for Codex/xAI. The
 session owns cancellation and closes sockets on logout, account replacement and
-close; it does not implement Realtime audio, automatic reconnect or HTTP fallback.
+close. This raw API does not implement Realtime audio or automatic replay.
+SDK Chat/Responses requests separately use managed Codex/xAI socket reuse,
+stale-connection repair and safe startup HTTP fallback by default with the native
+transport. Completed conversation/reasoning state is persisted locally; see the
+[SDK guide](sdk.md#durable-conversation-and-reasoning-replay).
+The upstream connection uses the pinned Go/Gorilla dialer policy for TLS, proxies,
+compression and control frames. Node `ws` is the public object over private stdio.
 Callers supply native `response.create` payloads and handle WebSocket events.
+Only Codex and xAI have outbound provider WebSockets in the pinned executor set;
+AI Studio retains its separate owned-browser relay.
 
 Quota endpoints and payloads were compared with
 [CLI Proxy's management center](https://github.com/router-for-me/Cli-Proxy-API-Management-Center/tree/c9e2f7cb0b065c13211285d9525bcc8761f17837/src/features/quota/providers).

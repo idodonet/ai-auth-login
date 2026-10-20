@@ -1,5 +1,6 @@
 import { estimateTokens } from "../../protocols/tokens.js";
 import { createHash, randomUUID } from "node:crypto";
+import { gunzipSync } from "node:zlib";
 import { authLifetime, createPKCE } from "../../auth/oauth.js";
 import type { CredentialState, ProviderAdapter, ProviderContext } from "../contract.js";
 import type { Result, ErrorCode } from "../../types.js";
@@ -176,6 +177,7 @@ async function status(state: CredentialState, context: ProviderContext) {
       },
     );
     if (!response.ok) {
+      await response.body?.cancel().catch(() => {});
       return fail<ReturnType<typeof parseUserStatus>>(
         response.status === 401 || response.status === 403 ? "auth-required" : "provider-error",
         `Devin status request failed (${response.status})`,
@@ -401,9 +403,11 @@ export const devin: ProviderAdapter = {
           });
           const expired = lifetime.error<CredentialState>();
           if (expired) {
+            await response.body?.cancel().catch(() => {});
             return expired;
           }
           if (!response.ok) {
+            await response.body?.cancel().catch(() => {});
             return fail("auth-denied", `Devin token exchange failed (${response.status})`);
           }
           const value = (await response.json()) as { token?: unknown };
@@ -710,11 +714,12 @@ async function* frames(response: Response, signal: AbortSignal) {
         if (buffer.length < length + 5) {
           break;
         }
-        const flag = buffer[0]!,
-          payload = buffer.slice(5, 5 + length);
+        const flag = buffer[0]!;
+        if (flag > 3) throw new Error("Invalid Devin frame flag");
+        let payload: Uint8Array = buffer.slice(5, 5 + length);
         buffer = buffer.slice(5 + length);
         if (flag & 1) {
-          throw new Error("Compressed Devin frame unsupported");
+          payload = gunzipSync(payload, { maxOutputLength: 64 * 1024 * 1024 });
         }
         if (flag & 2) {
           const trailer = JSON.parse(text(payload));
@@ -722,6 +727,9 @@ async function* frames(response: Response, signal: AbortSignal) {
             throw new Error("Devin stream failed");
           }
           ended = true;
+          // Connect's end-stream trailer completes the RPC. A pooled HTTP
+          // connection need not reach EOF; release it as the Go reader does.
+          return;
         } else {
           yield decodeProto(payload);
         }
@@ -747,22 +755,29 @@ async function nativeChat(
     return protocolError("Devin authentication required", 401);
   }
   let payload: Uint8Array;
+  let prepared: Awaited<ReturnType<NonNullable<ProviderContext["prepareDevin"]>>> | undefined;
   try {
     payload = chatPayload(body, t);
   } catch (error) {
     return protocolError(error instanceof Error ? error.message : "Invalid Devin request");
   }
+  if (context.prepareDevin) {
+    prepared = await context.prepareDevin(body, state, signal);
+    payload = prepared.body;
+  }
   const response = await context.fetch(
-    "https://server.codeium.com/exa.api_server_pb.ApiServerService/GetChatMessage",
+    prepared?.url ?? "https://server.codeium.com/exa.api_server_pb.ApiServerService/GetChatMessage",
     {
       method: "POST",
-      headers: {
+      headers: prepared?.headers ?? {
         Authorization: `Basic ${t}-${t}`,
         "Content-Type": "application/connect+proto",
         "Connect-Protocol-Version": "1",
         Accept: "*/*",
         "User-Agent": "",
+        "Sentry-Trace": `${randomUUID().replaceAll("-", "")}-${randomUUID().replaceAll("-", "").slice(0, 16)}-1`,
       },
+      ...(prepared ? { wireHeaders: prepared.headers } : {}),
       body: Buffer.from(payload),
       signal,
     },

@@ -1,9 +1,11 @@
 import { executeAnthropic } from "../../protocols/anthropic.js";
 import { randomUUID } from "node:crypto";
 import { hostname } from "node:os";
+import { packageVersion } from "../../version.js";
+import { discardResponse } from "../../http.js";
 import { createDeviceSession } from "../../auth/device.js";
 import { ok, fail } from "../../result.js";
-import { protocolError } from "../../protocols/openai.js";
+import { protocolError, requestBody } from "../../protocols/openai.js";
 import type { CredentialState, ProviderAdapter, ProviderContext } from "../contract.js";
 import type { Result } from "../../types.js";
 import { quota, quotaJSON, record, number, percent, timestamp, window } from "../quota.js";
@@ -29,9 +31,9 @@ const created = [
 function headers(deviceID: string): Record<string, string> {
   return {
     "X-Msh-Platform": "CLIProxyAPI",
-    "X-Msh-Version": "0.1.0",
+    "X-Msh-Version": packageVersion,
     "X-Msh-Device-Name": hostname(),
-    "X-Msh-Device-Model": `${process.platform}/${process.arch}`,
+    "X-Msh-Device-Model": `${process.platform === "win32" ? "windows" : process.platform} ${process.arch === "x64" ? "amd64" : process.arch === "ia32" ? "386" : process.arch}`,
     "X-Msh-Device-Id": deviceID,
   };
 }
@@ -147,6 +149,7 @@ function adapter(provider: "kimi" | "kimi-ai"): ProviderAdapter {
       try {
         const response = await form("device_authorization", {}, deviceID, context);
         if (!response.ok) {
+          await discardResponse(response);
           return fail(
             "provider-error",
             "Could not start Kimi authorization.",
@@ -259,6 +262,7 @@ function adapter(provider: "kimi" | "kimi-ai"): ProviderAdapter {
           context,
         );
         if (res.status === 401 || res.status === 403) {
+          await discardResponse(res);
           return fail("auth-required", "Sign in to Kimi again.");
         }
         const data = (await res.json()) as Record<string, unknown>;
@@ -363,13 +367,23 @@ function adapter(provider: "kimi" | "kimi-ai"): ProviderAdapter {
           path,
         )
       ) {
-        return executeAnthropic(request, (body, signal, action) =>
-          context.fetch(
+        return executeAnthropic(request, async (body, signal, action) => {
+          if (context.prepareBody)
+            body = await context.prepareBody(
+              provider,
+              body,
+              "/v1/messages",
+              action === "count",
+              signal,
+            );
+          return context.fetch(
             `${apiURL}/v1/messages${action === "count" ? "/count_tokens?beta=true" : ""}`,
             {
               method: "POST",
               headers: {
                 ...headers(String(state.credentials.deviceID ?? "")),
+                "User-Agent": `CLIProxyAPI/${packageVersion}`,
+                Accept: body.stream ? "text/event-stream" : "application/json",
                 "Content-Type": "application/json",
                 "anthropic-version": "2023-06-01",
                 Authorization: `Bearer ${state.credentials.apiKey ?? state.credentials.accessToken}`,
@@ -378,11 +392,17 @@ function adapter(provider: "kimi" | "kimi-ai"): ProviderAdapter {
               signal: AbortSignal.any([signal, context.signal]),
               redirect: "error",
             },
-          ),
-        );
+          );
+        });
       }
       if (!["/v1/chat/completions", "/v1/responses"].includes(path) || request.method !== "POST") {
         return protocolError("Kimi supports Chat Completions and Responses only.", 404);
+      }
+      if (path === "/v1/responses" && context.responsesHTTP) {
+        const body = await requestBody(request.clone());
+        if (body instanceof Response) return body;
+        if (body.input?.some?.((item: any) => item?.type === "compaction_trigger"))
+          return context.responsesHTTP(request, state);
       }
       const token = state.credentials.apiKey ?? state.credentials.accessToken;
       if (typeof token !== "string" || !token) {
@@ -392,7 +412,7 @@ function adapter(provider: "kimi" | "kimi-ai"): ProviderAdapter {
         if (typeof body.model !== "string") {
           return protocolError("A model is required.");
         }
-        const normalized: Record<string, any> = { ...body, model: nativeModel(body.model) };
+        let normalized: Record<string, any> = { ...body, model: nativeModel(body.model) };
         try {
           for (const key of ["tools", "functions"]) {
             if (Array.isArray(normalized[key])) {
@@ -411,14 +431,19 @@ function adapter(provider: "kimi" | "kimi-ai"): ProviderAdapter {
         }
         if (
           normalized.temperature !== undefined &&
-          normalized.temperature !== (normalized.thinking?.type === "disabled" ? 0.6 : 1)
+          normalized.temperature !==
+            (String(normalized.thinking?.type).toLowerCase() === "disabled" ? 0.6 : 1)
         ) {
           delete normalized.temperature;
         }
+        if (context.prepareBody)
+          normalized = await context.prepareBody(provider, body, path, false, signal);
         return context.fetch(`${apiURL}${path}`, {
           method: "POST",
           headers: {
             ...headers(String(state.credentials.deviceID ?? "")),
+            "User-Agent": `CLIProxyAPI/${packageVersion}`,
+            Accept: normalized.stream ? "text/event-stream" : "application/json",
             "Content-Type": "application/json",
             Authorization: `Bearer ${token}`,
           },

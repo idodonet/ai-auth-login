@@ -79,6 +79,12 @@ export function countedFetch(
                 throw new Error("Provider SSE frame exceeds 16 MiB.");
               }
               for (const frame of frames) {
+                if (
+                  /^event:\s*(?:response\.completed|response\.incomplete|message_stop|interaction\.completed|finish)\s*$/m.test(
+                    frame,
+                  )
+                )
+                  terminal = true;
                 if (/^event:\s*error\s*$/m.test(frame)) {
                   failOnce();
                 }
@@ -90,19 +96,39 @@ export function countedFetch(
                     terminal = true;
                   }
                   try {
-                    const event = JSON.parse(line.slice(5));
-                    if (
-                      event.type === "response.completed" ||
-                      event.type === "response.incomplete" ||
-                      event.type === "message_stop" ||
-                      event.choices?.some(
-                        (choice: { finish_reason?: unknown }) => choice.finish_reason,
-                      )
-                    ) {
-                      terminal = true;
-                    }
-                    if (event.error || event.type === "error" || event.type === "response.failed") {
-                      failOnce();
+                    const parsed = JSON.parse(line.slice(5));
+                    for (const event of Array.isArray(parsed) ? parsed : [parsed]) {
+                      if (!event || typeof event !== "object") continue;
+                      const native = event.response ?? event;
+                      if (
+                        event.type === "response.completed" ||
+                        event.type === "response.incomplete" ||
+                        event.type === "message_stop" ||
+                        event.event_type === "interaction.completed" ||
+                        event.event_type === "finish" ||
+                        event.type === "interaction.completed" ||
+                        (native.candidates?.length &&
+                          native.candidates.every(
+                            (candidate: { finishReason?: unknown }) => candidate.finishReason,
+                          )) ||
+                        event.choices?.some(
+                          (choice: { finish_reason?: unknown }) => choice.finish_reason,
+                        )
+                      ) {
+                        terminal = true;
+                      }
+                      if (
+                        event.error ||
+                        native.error ||
+                        event.interaction?.error ||
+                        event.type === "error" ||
+                        event.type === "response.failed" ||
+                        event.type === "interaction.failed" ||
+                        event.event_type === "response.failed" ||
+                        event.event_type === "interaction.failed"
+                      ) {
+                        failOnce();
+                      }
                     }
                   } catch {}
                 }

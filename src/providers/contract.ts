@@ -1,5 +1,10 @@
 import type WebSocket from "ws";
 import type {
+  PreparedRequest,
+  PreparedClaude,
+  PreparedAntigravityInteractions,
+} from "../native.js";
+import type {
   Account,
   AuthOptions,
   ConnectCredentials,
@@ -22,6 +27,60 @@ export interface CredentialState {
 export interface ProviderContext {
   fetch: typeof globalThis.fetch;
   signal: AbortSignal;
+  socketHeaders?: Headers;
+  codexModels?(plan: string, signal: AbortSignal): Promise<readonly Model[]>;
+  managedResponses?(request: Request, state: CredentialState): Promise<Response>;
+  responsesHTTP?(request: Request, state: CredentialState): Promise<Response>;
+  captureReasoning?: boolean;
+  prepareDevin?(
+    body: object,
+    state: CredentialState,
+    signal: AbortSignal,
+  ): Promise<PreparedRequest>;
+  prepareAntigravity?(
+    body: object,
+    count: boolean,
+    signal: AbortSignal,
+    chat?: boolean,
+  ): Promise<PreparedAntigravityInteractions>;
+  prepareAntigravityInteractions?(
+    body: object,
+    signal: AbortSignal,
+  ): Promise<PreparedAntigravityInteractions>;
+  translateAntigravityInteractions?(
+    original: Record<string, any>,
+    prepared: object,
+    response: Response,
+    signal: AbortSignal,
+  ): Promise<Response>;
+  prepareBody?(
+    provider:
+      "gemini" | "gemini-interactions" | "vertex" | "kimi" | "kimi-ai" | "meta" | "aistudio",
+    body: object,
+    path: string,
+    count: boolean,
+    signal: AbortSignal,
+  ): Promise<Record<string, any>>;
+  websocketConnection?(
+    url: string,
+    headers: Headers,
+    signal: AbortSignal,
+    provider?: "codex" | "xai",
+  ): import("node:stream").Duplex;
+  cleanAntigravity?(
+    request: object,
+    model: string,
+    signal: AbortSignal,
+  ): Promise<Record<string, any>>;
+  prepareClaude?(
+    body: object,
+    state: CredentialState,
+    incoming: Headers,
+    count: boolean,
+    native: boolean,
+    signal: AbortSignal,
+    chat?: boolean,
+  ): Promise<PreparedClaude>;
 }
 export type AdapterAuthSession =
   | {

@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { connectResponsesSocket } from "../../protocols/websocket.js";
 import { estimateTokens } from "../../protocols/tokens.js";
 import { executeImages } from "./images.js";
@@ -10,6 +11,8 @@ import { number, timestamp, window } from "../quota.js";
 import { ok, fail } from "../../result.js";
 import { protocolError } from "../../protocols/openai.js";
 
+const clientVersion = "0.163.0";
+const userAgent = `codex-tui/${clientVersion} (Mac OS 26.5.2; arm64) iTerm.app/3.6.11 (codex-tui; ${clientVersion})`;
 const clientID = "app_EMoamEEZ73f0CkXaXp7hrann";
 const redirect = "http://localhost:1455/auth/callback";
 const base = "https://chatgpt.com/backend-api/codex";
@@ -43,8 +46,8 @@ function endpoint(state: CredentialState): string | null {
 function headers(state: CredentialState, caller?: Headers): Headers {
   const h = new Headers({
     Authorization: `Bearer ${state.credentials.access_token ?? state.credentials.apiKey}`,
-    originator: "codex_cli_rs",
-    "User-Agent": "codex_cli_rs/0.159.0",
+    originator: "codex-tui",
+    "User-Agent": userAgent,
     Accept: "application/json",
   });
   for (const name of [
@@ -71,6 +74,9 @@ function headers(state: CredentialState, caller?: Headers): Headers {
   if (account) {
     h.set("ChatGPT-Account-ID", account);
   }
+  // Upstream default Codex policy is applied after caller/credential headers.
+  h.set("User-Agent", userAgent);
+  h.set("Originator", "codex-tui");
   return h;
 }
 function network<T>(context: ProviderContext): Result<T> {
@@ -91,6 +97,7 @@ async function token(
       signal: context.signal,
     });
     if (!response.ok) {
+      await response.body?.cancel().catch(() => {});
       return fail(
         response.status === 400 || response.status === 401 ? "auth-required" : "provider-error",
         `Codex token exchange failed (${response.status})`,
@@ -128,6 +135,7 @@ async function read(
   try {
     const response = await context.fetch(url, { headers: headers(state), signal: context.signal });
     if (!response.ok) {
+      await response.body?.cancel().catch(() => {});
       return fail(
         response.status === 401 || response.status === 403
           ? "auth-required"
@@ -158,7 +166,7 @@ export const codex: ProviderAdapter = {
       "responses.websocket",
     ],
     quota: true,
-    modelDiscovery: "live",
+    modelDiscovery: "catalog",
   },
   async beginAuth(context, options) {
     if (options?.method === "device") {
@@ -173,6 +181,7 @@ export const codex: ProviderAdapter = {
           },
         );
         if (!response.ok) {
+          await response.body?.cancel().catch(() => {});
           return fail("provider-error", `Codex device login failed (${response.status})`);
         }
         const data = (await response.json()) as Record<string, any>;
@@ -202,9 +211,11 @@ export const codex: ProviderAdapter = {
                 },
               );
               if ([403, 404].includes(response.status)) {
+                await response.body?.cancel().catch(() => {});
                 return { pending: true };
               }
               if (!response.ok) {
+                await response.body?.cancel().catch(() => {});
                 return fail(
                   "provider-error",
                   `Codex device polling failed (${response.status})`,
@@ -296,7 +307,7 @@ export const codex: ProviderAdapter = {
       if (options?.validate === false) {
         return ok(state);
       }
-      const result = await read(`${url}/models?client_version=0.159.0`, state, context);
+      const result = await read(`${url}/models?client_version=${clientVersion}`, state, context);
       return result.ok ? ok(state) : result;
     }
     if (!str(state.credentials.access_token)) {
@@ -326,7 +337,7 @@ export const codex: ProviderAdapter = {
       current = refreshed.value;
     }
     if (options?.validate) {
-      const result = await read(`${url}/models?client_version=0.159.0`, current, context);
+      const result = await read(`${url}/models?client_version=${clientVersion}`, current, context);
       if (!result.ok) {
         return result;
       }
@@ -398,7 +409,11 @@ export const codex: ProviderAdapter = {
     if (!url) {
       return fail("invalid-state", "Invalid Codex endpoint");
     }
-    const result = await read(`${url}/models?client_version=0.159.0`, state, context);
+    if (!state.credentials.apiKey && context.codexModels) {
+      const auth = claims(state.credentials.id_token)["https://api.openai.com/auth"] ?? {};
+      return ok(await context.codexModels(str(auth.chatgpt_plan_type) ?? "", context.signal));
+    }
+    const result = await read(`${url}/models?client_version=${clientVersion}`, state, context);
     if (!result.ok) {
       return result;
     }
@@ -425,9 +440,40 @@ export const codex: ProviderAdapter = {
   async openResponsesSocket(state, context) {
     const url = endpoint(state);
     if (!url) return fail("invalid-state", "Invalid Codex endpoint.");
-    const h = headers(state);
-    h.set("OpenAI-Beta", "responses_websockets=2026-02-06");
-    return connectResponsesSocket(url, h, context.signal);
+    const incoming = context.socketHeaders;
+    const h = new Headers({
+      Authorization: `Bearer ${state.credentials.access_token ?? state.credentials.apiKey}`,
+    });
+    for (const name of [
+      "x-codex-beta-features",
+      "x-codex-turn-state",
+      "x-codex-turn-metadata",
+      "x-client-request-id",
+      "x-responsesapi-include-timing-metrics",
+      "version",
+      "x-openai-internal-codex-responses-lite",
+      "conversation_id",
+    ]) {
+      const value = incoming?.get(name);
+      if (value) h.set(name, value);
+    }
+    const beta = incoming?.get("OpenAI-Beta");
+    h.set(
+      "OpenAI-Beta",
+      beta?.includes("responses_websockets=") ? beta : "responses_websockets=2026-02-06",
+    );
+    // Session fallback is computed before upstream's final identity policy.
+    const selectedUA = incoming?.get("user-agent") ?? (state.credentials.apiKey ? "" : userAgent);
+    const sessionId =
+      incoming?.get("session-id") ??
+      incoming?.get("session_id") ??
+      (selectedUA.includes("Mac OS") ? randomUUID() : null);
+    if (sessionId) h.set("session_id", sessionId);
+    const account = headers(state).get("ChatGPT-Account-ID");
+    if (!state.credentials.apiKey && account) h.set("ChatGPT-Account-ID", account);
+    h.set("User-Agent", userAgent);
+    h.set("Originator", "codex-tui");
+    return connectResponsesSocket(url, h, context.signal, context.websocketConnection, "codex");
   },
   async execute(request, state, context) {
     if (
@@ -441,6 +487,18 @@ export const codex: ProviderAdapter = {
       return protocolError("Invalid Codex endpoint");
     }
     const path = new URL(request.url).pathname.replace(/^\/v1/, "");
+    if (
+      request.method === "POST" &&
+      ["/responses", "/chat/completions"].includes(path) &&
+      context.managedResponses
+    )
+      return context.managedResponses(request, state);
+    if (
+      request.method === "POST" &&
+      ["/responses", "/responses/compact", "/chat/completions"].includes(path) &&
+      context.responsesHTTP
+    )
+      return context.responsesHTTP(request, state);
     if (request.method === "POST" && ["/images/generations", "/images/edits"].includes(path)) {
       return executeImages(request, url, headers(state, request.headers), context);
     }

@@ -39,13 +39,18 @@ const sse = (events: unknown[]) =>
     headers: { "content-type": "text/event-stream" },
   });
 
+let fixtureNetwork = globalThis.fetch;
+function fixtureSession(options: ConstructorParameters<typeof ProviderSession>[0] = {}) {
+  return new ProviderSession({ ...options, fetch: options.fetch ?? fixtureNetwork });
+}
+
 async function mockNetwork<T>(fetch: typeof globalThis.fetch, run: () => Promise<T>) {
-  const previous = globalThis.fetch;
-  globalThis.fetch = fetch;
+  const previous = fixtureNetwork;
+  fixtureNetwork = fetch;
   try {
     return await run();
   } finally {
-    globalThis.fetch = previous;
+    fixtureNetwork = previous;
   }
 }
 
@@ -67,7 +72,7 @@ test("public state lifecycle and genuine SDK forwarding, models and tools", asyn
       return Response.json(request.url.endsWith("/responses") ? response : completion);
     },
     async () => {
-      const session = new ProviderSession();
+      const session = fixtureSession();
       session.onStateChange((state) => {
         saved = state;
       });
@@ -80,7 +85,7 @@ test("public state lifecycle and genuine SDK forwarding, models and tools", asyn
       );
       assert.equal(session.provider, "openai-compatibility");
       assert.ok(saved);
-      const restored = new ProviderSession({ state: saved });
+      const restored = fixtureSession({ state: saved });
       assert.deepEqual(unwrap(await restored.checkAuth()), { valid: true });
       const sdk = unwrap(await session.createSDK({ maxRetries: 0, project: "configured-project" }));
       assert.ok(sdk instanceof OpenAI);
@@ -144,7 +149,7 @@ test("SDK counts actual retries and preserves provider HTTP errors", async () =>
       );
     },
     async () => {
-      const session = new ProviderSession();
+      const session = fixtureSession();
       unwrap(
         await session.connect("openai-compatibility", {
           kind: "api-key",
@@ -223,7 +228,7 @@ test("SDK reads chat and Responses SSE and close cancels an active body", async 
           ]);
     },
     async () => {
-      const session = new ProviderSession();
+      const session = fixtureSession();
       unwrap(
         await session.connect("openai-compatibility", {
           kind: "api-key",
@@ -301,7 +306,7 @@ for (const provider of apiProviders) {
         return Response.json({ data: [model] });
       },
       async () => {
-        const session = new ProviderSession();
+        const session = fixtureSession();
         unwrap(
           await session.connect(provider, {
             kind: "api-key",
@@ -311,7 +316,7 @@ for (const provider of apiProviders) {
         );
         const state = session.exportState();
         assert.ok(state);
-        const restored = new ProviderSession({ state });
+        const restored = fixtureSession({ state });
         assert.deepEqual(unwrap(await restored.checkAuth()), { valid: true });
         const sdk = unwrap(await restored.createSDK({ maxRetries: 0 }));
         const models = unwrap(await restored.listModels());
@@ -339,7 +344,7 @@ test("Antigravity restored credentials discover models through both public paths
     },
     async () => {
       // Only tests understand this fixture; consumers persist exportState() untouched.
-      const session = new ProviderSession({
+      const session = fixtureSession({
         state: JSON.stringify({
           version: 1,
           provider: "antigravity",
@@ -373,7 +378,7 @@ test("Devin status protobuf validation precedes public model discovery", async (
       return new Response(Uint8Array.of(10, 0));
     },
     async () => {
-      const session = new ProviderSession();
+      const session = fixtureSession();
       unwrap(await session.connect("devin", { kind: "api-key", apiKey: "fixture" }));
       const sdk = unwrap(await session.createSDK({ maxRetries: 0 }));
       assert.deepEqual((await sdk.models.list()).data, unwrap(await session.listModels()));
@@ -402,7 +407,7 @@ test("callback completion returns displayable failures and does not destroy prev
       });
     },
     async () => {
-      const session = new ProviderSession();
+      const session = fixtureSession();
       unwrap(await session.connect("meta", { kind: "api-key", apiKey: "fixture-key" }));
       const previous = session.exportState();
       let changes = 0;
@@ -430,7 +435,7 @@ test("callback completion returns displayable failures and does not destroy prev
       unwrap(await login.complete(callback.href));
       assert.equal(session.provider, "codex");
       assert.equal(changes, 1);
-      const restored = new ProviderSession({ state: session.exportState()! });
+      const restored = fixtureSession({ state: session.exportState()! });
       assert.deepEqual(unwrap(await restored.checkAuth()), { valid: true });
       await session.close();
       await session.logout();
@@ -442,7 +447,7 @@ test("callback completion returns displayable failures and does not destroy prev
 
 test("AI Studio private relay works with real SDK and closes its listener", async () => {
   const { WebSocket } = await import("ws");
-  const session = new ProviderSession();
+  const session = fixtureSession();
   unwrap(await session.connect("aistudio", { kind: "relay" }));
   const connection = session.getConnection();
   assert.ok(connection);
@@ -538,7 +543,7 @@ for (const provider of [
           assert.equal(request.headers.get("x-api-key"), "fixture-key");
           assert.equal(body.tools[0].name, "weather");
           assert.equal(body.messages[0].content[0].text, "Hello");
-          return Response.json({
+          const native = {
             id: "msg_fixture",
             type: "message",
             role: "assistant",
@@ -548,7 +553,28 @@ for (const provider of [
             ],
             stop_reason: "tool_use",
             usage: { input_tokens: 2, output_tokens: 1 },
-          });
+          };
+          if (!body.stream) return Response.json(native);
+          return sse([
+            { type: "message_start", message: { ...native, content: [], stop_reason: null } },
+            {
+              type: "content_block_start",
+              index: 0,
+              content_block: { type: "tool_use", id: "call_fixture", name: "weather", input: {} },
+            },
+            {
+              type: "content_block_delta",
+              index: 0,
+              delta: { type: "input_json_delta", partial_json: '{"city":"Warsaw"}' },
+            },
+            { type: "content_block_stop", index: 0 },
+            {
+              type: "message_delta",
+              delta: { stop_reason: "tool_use" },
+              usage: { output_tokens: 1 },
+            },
+            { type: "message_stop" },
+          ]);
         }
         if (provider === "gemini-interactions") {
           assert.ok(request.url.endsWith("/interactions"));
@@ -570,7 +596,10 @@ for (const provider of [
         if (provider === "gemini" || provider === "vertex") {
           assert.equal(request.headers.get("x-goog-api-key"), "fixture-key");
           assert.ok(request.url.endsWith("/models/fixture-model:generateContent"));
-          assert.equal(body.tools[0].functionDeclarations[0].name, "weather");
+          assert.equal(
+            (body.tools[0].functionDeclarations ?? body.tools[0].function_declarations)[0].name,
+            "weather",
+          );
           assert.equal(body.contents[0].parts[0].text, "Hello");
           return Response.json({
             candidates: [
@@ -643,7 +672,7 @@ for (const provider of [
         });
       },
       async () => {
-        const session = new ProviderSession();
+        const session = fixtureSession();
         unwrap(await session.connect(provider, { kind: "api-key", apiKey: "fixture-key" }));
         const sdk = unwrap(await session.createSDK({ maxRetries: 0 }));
         const parameters = { type: "object", properties: { city: { type: "string" } } };
