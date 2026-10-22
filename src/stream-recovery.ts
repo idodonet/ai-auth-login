@@ -3,6 +3,12 @@ import { parseSSE, encodeSSE, streamSSE } from "./protocols/sse.js";
 import type { JSONBody } from "./protocols/openai.js";
 import { ResponsesRecovery } from "./protocols/responses-recovery.js";
 
+const recoveryStates = new WeakMap<Response, { retried: boolean }>();
+/** Read at terminal capture, since a response can start retrying after its headers arrive. */
+export function wasStreamRecovered(response: Response): boolean {
+  return recoveryStates.get(response)?.retried ?? false;
+}
+
 function interrupted(error: unknown): boolean {
   if (!(error instanceof Error)) return false;
   const code = "code" in error ? error.code : undefined;
@@ -81,6 +87,7 @@ export async function recoverStream(
     new Request(request.url, { method: "POST", headers, signal, body: JSON.stringify(body) });
   const initial = await send(makeRequest(input));
   if (!initial.ok || !initial.body) return initial;
+  const recoveryState = { retried: false };
 
   async function* events(): AsyncGenerator<Uint8Array> {
     let response = initial,
@@ -94,6 +101,7 @@ export async function recoverStream(
       let terminal = false;
       try {
         if (attempt) {
+          recoveryState.retried = true;
           // Continuations are new generations, not idempotent replays of the first request.
           headers.delete("idempotency-key");
           const messages =
@@ -180,6 +188,9 @@ export async function recoverStream(
           if (id !== undefined) value.id = id;
           if (created !== undefined) value.created = created;
           for (const choice of value.choices ?? []) {
+            // A continuation is generated against a different conversation. Its
+            // signed text cannot be replayed as part of the combined assistant turn.
+            if (attempt && choice.delta) delete choice.delta.gemini_text_parts;
             if (
               choice.index !== 0 ||
               choice.delta?.tool_calls ||
@@ -212,5 +223,7 @@ export async function recoverStream(
       await setTimeout(Math.min(1000 * 2 ** attempt, 8000), undefined, { signal });
     }
   }
-  return streamSSE(events(), initial, () => controller.abort());
+  const recovered = streamSSE(events(), initial, () => controller.abort());
+  recoveryStates.set(recovered, recoveryState);
+  return recovered;
 }

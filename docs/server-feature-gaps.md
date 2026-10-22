@@ -1,8 +1,9 @@
 # CLIProxyAPI server features and remaining SDK gaps
 
-Compared with CLIProxyAPI v8.0.36, commit
-`20c9095cac089c6a8e40554debe4dd8a19d4c14f`, on 2026-10-20.
-This was the latest release and main revision when checked on 2026-10-20.
+Compared with CLIProxyAPI v8.0.39, commit
+`ceb045a129d43f805e93a5e4aef3a59b108f34f7`, the latest release checked on 2026-10-22.
+Quota display behavior is compared separately with management-center commit
+`714de0760a3ce86094b178fb46f834d34bc4a2a5` (2026-10-21).
 Paths below refer to that source checkout. The package embeds selected executor
 preparation and transport code; it does not run the server's conductor.
 
@@ -48,7 +49,8 @@ point, and replaying a tool operation can execute it twice.
   features the Go reference supports either; a raw proxy route is not proof.
 - Model catalogs are snapshots except where discovery is live. Go's remote
   catalog updates and server model filtering are not reproduced by static lists.
-  The embedded Claude, Kimi, Meta, Vertex and Devin model IDs match this pin;
+  Codex OAuth uses the pinned plan-based Go registry and its background updater
+  with the default transport; this is not the server's account-pool filtering.
   xAI also advertises the video models used by the implemented video endpoints.
 
 The exposed providers cover the executor families registered in
@@ -58,8 +60,25 @@ establish an additional registered provider or supported login flow.
 ## What this audit verified
 
 The follow-up fixes and per-provider evidence are in
-[request parity](request-parity.md#latest-upstream-comparison-2026-10-20).
+[request parity](request-parity.md#current-upstream-and-quota-comparison-2026-10-22).
 Existing package/demo fixtures, matching upstream Go fixtures, and temporary local
 payload/stream probes establish those specific behaviors. They do not establish
 live account access, every optional configuration branch, absence of all bugs,
 or provider permission to use a subscription through this application.
+
+## Quota reporting is separate from scheduling
+
+`getQuota()` returns provider-reported subscription windows, optional monetary
+balances, and usage breakdowns. Antigravity reports one window for each usable
+`retrieveUserQuotaSummary` bucket, with its group metadata; model catalog
+`quotaInfo` does not create additional limits. Group counts are dynamic.
+Claude extra usage, Codex credits, and xAI spending budgets belong in `balances`;
+xAI product shares belong in `usageBreakdown`. Partial billing failures can
+produce `warnings`. Unknown values stay unknown.
+
+Quota reads have a 60-second operation deadline, including their authentication
+wait, and JSON quota attempts have a 15-second deadline. These bounds do not
+implement the conductor's quota-aware account scheduler, reservation/accounting
+policy, distributed cooldown, or credit-spending decisions. A successful local
+parser fixture also does not establish that a particular live account is entitled
+to the reported model or that an expired login can retrieve its quotas.

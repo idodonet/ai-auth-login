@@ -1,36 +1,40 @@
 # Provider request parity
 
-Reference: CLIProxyAPI `d318bcc3afb9ea8782862f5e8cdb541afdc9dfa5`.
+Current native reference: CLIProxyAPI v8.0.39,
+`ceb045a129d43f805e93a5e4aef3a59b108f34f7` (latest release checked 2026-10-22).
 Initial port: `e2bff0107bb307337aaa19018ccddd55f64253d5`.
-Quota reference: management center `c9e2f7cb0b065c13211285d9525bcc8761f17837`.
+Current quota reference: management center
+`714de0760a3ce86094b178fb46f834d34bc4a2a5` (2026-10-21).
+Dated sections below retain their original pins and evidence as historical records.
 
 This audit compares request construction with those references. It does not
 establish byte-for-byte equivalence with all CLIProxyAPI configuration branches,
 official-client identity, account permissions, or compliance with provider terms.
 
-## Implemented corrections
+## Initial corrections and retained behavior
 
-| Provider                       | Request behavior                                                                                                                                                                                                                                                                                               | Upstream source                                                                                                                                                         |
-| ------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Antigravity                    | Hub fallback 2.9.1; lazy manifest refresh; matching onboarding suffix/metadata; stable text-derived session IDs; agent/image request IDs; original Go schema cleaner scoped to tool/output schemas; user boundary turns for Gemini; count-only field stripping; remove Gemini maxOutputTokens as upstream does | `internal/misc/antigravity_version.go`, `internal/runtime/executor/antigravity_executor_request.go`, `antigravity_executor_tokens.go`, `internal/util/gemini_schema.go` |
-| Claude                         | Original Go executor prepares native/translated bodies: signing, billing/system transformations, cache controls, native/helper/subagent classification, feature betas, credential identity, diagnostics policy and MCP tool aliases; original uTLS/header ordering used on wire                                | `internal/runtime/executor/claude_executor_request.go`, `helps/claude_device_profile.go`, `helps/claude_credential_identity.go`                                         |
-| Codex                          | OAuth TUI client version 0.163.0; API-key native identity policy retained; existing metadata allowlist and SSE negotiation retained                                                                                                                                                                            | `internal/runtime/executor/codex_executor_request.go`                                                                                                                   |
-| xAI                            | Fallback 1.0.46; lazy npm version refresh; explicit Accept/connection/conversation headers; Responses always requests SSE, collected for nonstream callers; strips unsupported continuation/cache/stop fields                                                                                                  | `internal/runtime/executor/helps/xai_version.go`, `xai_executor_request.go`, `xai_executor_execute.go`                                                                  |
-| Kimi and Kimi AI               | Current distribution build version, explicit UA/Accept, Go-style OS/architecture labels                                                                                                                                                                                                                        | `internal/auth/kimi/kimi.go`, `internal/runtime/executor/kimi_executor.go`                                                                                              |
-| Meta                           | Existing generation identity retained; explicit JSON/SSE Accept and streaming cache-control                                                                                                                                                                                                                    | `internal/runtime/executor/meta_executor_execute.go`                                                                                                                    |
-| Gemini / Interactions / Vertex | Core API authentication and native envelope retained; default HTTP requests no longer gain Fetch browser headers                                                                                                                                                                                               | `internal/runtime/executor/gemini_executor.go`, `gemini_vertex_executor.go`                                                                                             |
-| Devin                          | Existing Connect-RPC contract retained; tracing header; empty UA omitted on wire; automatic gzip negotiation disabled                                                                                                                                                                                          | `internal/runtime/executor/devin_executor.go`, `helps/proxy_helpers.go`                                                                                                 |
-| OpenAI-compatible              | Upstream default UA; credential-owned header overrides; local SDK Stainless metadata removed; JSON payload has known byte length; multipart/binary passthrough remains streaming                                                                                                                               | `internal/runtime/executor/openai_compat_executor.go`                                                                                                                   |
-| AI Studio                      | Browser relay retained; provider HTTP remains browser-owned, not Node transport                                                                                                                                                                                                                                | `internal/runtime/executor/aistudio_executor.go`                                                                                                                        |
+| Provider                       | Request behavior                                                                                                                                                                                                                                                                                                                                         | Upstream source                                                                                                                                                         |
+| ------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Antigravity                    | Initial Hub fallback 2.9.1 (current fallback recorded below); lazy manifest refresh; matching onboarding suffix/metadata; stable text-derived session IDs; agent/image request IDs; original Go schema cleaner scoped to tool/output schemas; user boundary turns for Gemini; count-only field stripping; remove Gemini maxOutputTokens as upstream does | `internal/misc/antigravity_version.go`, `internal/runtime/executor/antigravity_executor_request.go`, `antigravity_executor_tokens.go`, `internal/util/gemini_schema.go` |
+| Claude                         | Original Go executor prepares native/translated bodies: signing, billing/system transformations, cache controls, native/helper/subagent classification, feature betas, credential identity, diagnostics policy and MCP tool aliases; original uTLS/header ordering used on wire                                                                          | `internal/runtime/executor/claude_executor_request.go`, `helps/claude_device_profile.go`, `helps/claude_credential_identity.go`                                         |
+| Codex                          | OAuth TUI client version 0.163.0; API-key native identity policy retained; existing metadata allowlist and SSE negotiation retained                                                                                                                                                                                                                      | `internal/runtime/executor/codex_executor_request.go`                                                                                                                   |
+| xAI                            | Fallback 1.0.46; lazy npm version refresh; explicit Accept/connection/conversation headers; Responses always requests SSE, collected for nonstream callers; strips unsupported continuation/cache/stop fields                                                                                                                                            | `internal/runtime/executor/helps/xai_version.go`, `xai_executor_request.go`, `xai_executor_execute.go`                                                                  |
+| Kimi and Kimi AI               | Current distribution build version, explicit UA/Accept, Go-style OS/architecture labels                                                                                                                                                                                                                                                                  | `internal/auth/kimi/kimi.go`, `internal/runtime/executor/kimi_executor.go`                                                                                              |
+| Meta                           | Existing generation identity retained; explicit JSON/SSE Accept and streaming cache-control                                                                                                                                                                                                                                                              | `internal/runtime/executor/meta_executor_execute.go`                                                                                                                    |
+| Gemini / Interactions / Vertex | Core API authentication and native envelope retained; default HTTP requests no longer gain Fetch browser headers                                                                                                                                                                                                                                         | `internal/runtime/executor/gemini_executor.go`, `gemini_vertex_executor.go`                                                                                             |
+| Devin                          | Existing Connect-RPC contract retained; tracing header; empty UA omitted on wire; automatic gzip negotiation disabled                                                                                                                                                                                                                                    | `internal/runtime/executor/devin_executor.go`, `helps/proxy_helpers.go`                                                                                                 |
+| OpenAI-compatible              | Upstream default UA; credential-owned header overrides; local SDK Stainless metadata removed; JSON payload has known byte length; multipart/binary passthrough remains streaming                                                                                                                                                                         | `internal/runtime/executor/openai_compat_executor.go`                                                                                                                   |
+| AI Studio                      | Browser relay retained; provider HTTP remains browser-owned, not Node transport                                                                                                                                                                                                                                                                          | `internal/runtime/executor/aistudio_executor.go`                                                                                                                        |
 
-The Antigravity quota `cli/1.0.13` and xAI quota pager/shell `0.2.91`
-identities are phase-specific constants copied from the management center's
-`src/utils/quota/constants.ts`. They are retained to match that reference.
-Generation uses the server reference. Different phases do not automatically
-imply an accidental mismatch. Kimi's version denotes this distribution's build,
-not a claim that it is a particular Go server release.
+Antigravity quota now uses the management center's
+`antigravity/hub/2.23.0 darwin/arm64` constant. xAI quota uses the shared current
+client version, whose fallback is `1.0.46`. The old `cli/1.0.13` and pager/shell
+`0.2.91` quota identities came from the earlier management-center pin and are
+no longer current. Generation uses the server reference; Antigravity generation
+has a `2.24.0` fallback and lazy manifest refresh. Kimi's version denotes this
+distribution's build, not a claim that it is a particular Go server release.
 
-Codex OAuth model discovery now uses the original v8.0.36 Go registry getters and
+Codex OAuth model discovery uses the pinned v8.0.39 Go registry getters and
 plan mapping: free, plus, team/business/go, and pro (also the unknown-plan fallback).
 These getters include upstream's built-in image models. With the default transport,
 the original nonblocking updater refreshes from CLIProxyAPI's catalog sources every
@@ -42,7 +46,7 @@ Codex's advertised client version is intentionally overridden to `0.163.0`, matc
 the normalized version in the installed desktop's model cache (bundled executable:
 `0.163.0-alpha.10.2`; separately installed shell CLI: `0.160.0`). This applies to
 metadata discovery, HTTP generation and managed/raw WebSockets. It is newer than
-CLIProxyAPI v8.0.36's default, using its supported OAuth User-Agent override and per-credential header-policy
+the pinned CLIProxyAPI default, using its supported OAuth User-Agent override and per-credential header-policy
 setting so its final header policy does not overwrite that version. API-key
 requests retain the original native header policy. A
 read-only comparison with the same demo account confirmed that `0.160.0` exposes
@@ -51,8 +55,8 @@ is model metadata, not proof of inference entitlement for every listed model.
 
 ## Transport and lifecycle
 
-Default HTTP is executed by a private stdio helper linked to CLIProxyAPI v8.0.23
-(`d318bcc`). It calls the original `NewUtlsHTTPClient`,
+Default HTTP is executed by a private stdio helper linked to CLIProxyAPI v8.0.39
+(`ceb045a`). It calls the original `NewUtlsHTTPClient`,
 `NewAnthropicHttpClient`, `NewDevinHTTPClient`, and `NewProxyAwareHTTPClient`
 constructors. Antigravity retains its default short-mode HTTP/1.1/no-ALPN policy
 and disabled idle pooling. Claude inference retains upstream custom Node/OpenSSL
@@ -632,11 +636,11 @@ Permanent regression cases are in `test/replay-recovery.test.ts`. Review logs us
 the `/tmp/ai-auth-regression-*` prefix. These are local fixture and package checks;
 live provider accounts and newer upstream revisions remain unverified.
 
-## Latest upstream comparison (2026-10-20)
+## Historical upstream comparison (2026-10-20)
 
 Latest release and `main` were checked directly against GitHub: **v8.0.36**, commit
-`20c9095cac089c6a8e40554debe4dd8a19d4c14f`. The native module now pins that release.
-The earlier sections remain historical records of the v8.0.23 comparisons.
+`20c9095cac089c6a8e40554debe4dd8a19d4c14f`. The native module pinned that release at the time.
+This section and its check counts are historical; the current pin is recorded above.
 
 The upgrade includes the original executors' current request preparation,
 signature validation/replay, namespace and tool transforms, managed WebSocket
@@ -693,3 +697,75 @@ and the upstream provider/translator/signature/transport tests. The latter passe
 `/tmp/ai-auth-latest-*` and `/tmp/ai-auth-native-probe/latest-*.mjs`. Live accounts,
 other operating systems' runtime behavior and commits after this snapshot are
 not certified by these fixture checks.
+
+## Current upstream and quota comparison (2026-10-22)
+
+The native dependency is now CLIProxyAPI **v8.0.39**
+(`ceb045a129d43f805e93a5e4aef3a59b108f34f7`). This brings the current original
+request/response translators and managed Codex/xAI executors into the helper.
+The intentional Codex OAuth `0.163.0` override remains. AI Studio's copied
+normalization methods were unchanged between v8.0.36 and v8.0.39.
+
+Upstream changes include Antigravity streamed tool indices and reasoning replay
+context handling, Claude stop-reason behavior, Gemini terminal-disconnect
+handling, and Codex duplex response settings. A dependency upgrade only applies
+where the helper actually executes that upstream path: capture-only preparation
+does not inherit the server conductor or its end-to-end reasoning ledger. SDK
+conversation replay still requires separate integration checks.
+
+Quota parsing follows management-center commit
+`714de0760a3ce86094b178fb46f834d34bc4a2a5`, especially
+`src/features/quota/providers/`, `src/utils/quota/builders.ts`, and
+`src/utils/quota/constants.ts`:
+
+- Antigravity consumes `retrieveUserQuotaSummary` groups and buckets. It retains
+  bucket IDs, group labels/descriptions, periods, reset times and zero remaining
+  fractions. An empty usable result can fall through to the next endpoint.
+  `fetchAvailableModels.quotaInfo` no longer creates additional windows. The
+  number of limits follows returned groups, including new groups such as Argon.
+- Claude subscription windows are selected from the known plan keys, with scoped
+  Fable usage handled separately. Dollar budgets and enabled extra usage go to
+  `balances`, avoiding duplicate rolling-limit entries.
+- Codex subscription limits retain their feature scope and reported duration.
+  Credits go to `balances`, including unlimited status where reported.
+- xAI weekly quota stays in `windows`, raw period labels are retained, product
+  usage shares go to `usageBreakdown`, and monthly/on-demand/prepaid monetary
+  values go to `balances`. Partial billing failures are exposed as `warnings`.
+- Kimi/Kimi AI, Meta and Devin continue to use their own quota contracts. Gemini
+  API-key, Vertex, AI Studio and generic OpenAI-compatible connections still
+  report unsupported where no account quota adapter exists.
+
+The additive public metadata and arrays are described in [the SDK guide](sdk.md).
+Moving financial/product rows out of `windows` is an intentional correction:
+consumers must render the appropriate arrays rather than interpreting every row
+as an independent rate limit. Quota reads have a 60-second total deadline,
+including their authentication wait; JSON quota attempts have 15-second bounds.
+
+The native transport also decodes Claude OAuth's `compress` response encoding
+using the same standard-library LZW mode as upstream. Multiple `Content-Encoding`
+header lines are combined in decode order, and decoder cleanup covers failures
+during setup of a later encoding. This allows the OAuth adapter to advertise the
+upstream encoding list without promising an unsupported decoder.
+
+Host native compilation, its compression regression cases, and selected upstream
+Antigravity/Gemini/Claude/Codex executor regression tests passed during this round.
+All six native targets built successfully; cross-compilation does not establish
+runtime behavior on each operating system. Earlier 7,257-case counts above belong
+to the v8.0.36 audit.
+
+After the initial expired-credential requests returned 401, a normal guarded
+refresh enabled a controlled live Antigravity comparison. With the same account,
+project, endpoint and body, the old CLI quota identity returned two Claude/GPT
+buckets; Hub 2.23.0 returned five buckets across Gemini, Claude/GPT and Argon.
+The compiled package's `getQuota()` then returned those five windows using one
+summary request and no model-catalog request. This proves the missing-group
+cause and fix for the tested session. Its identity was not independently matched
+to the screenshot; the screenshot's exact percentages are not claimed.
+
+An additional differential runner executed original pinned management builders
+and current package adapters on 23 comparisons, including malformed, empty,
+financial and dynamic-group cases. All passed with no unexpected differences.
+The package deliberately rejects nonpositive numeric reset timestamps instead of
+reproducing JavaScript's calendar coercion of the string `"0"`. Full-package,
+demo and artifact verification are recorded in the execution plan. Other providers'
+account access and entitlements remain outside these local fixture results.

@@ -2,12 +2,16 @@ import { collectGeminiStream } from "../../protocols/gemini.js";
 import { randomUUID, createHash, randomBytes } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 import { fail, ok } from "../../result.js";
-import type { Result } from "../../types.js";
+import type { Result, QuotaWindow } from "../../types.js";
 import type { CredentialState, JsonValue, ProviderAdapter, ProviderContext } from "../contract.js";
 import { executeGemini } from "../../protocols/gemini.js";
 import { createOAuthSession, createPKCE } from "../../auth/oauth.js";
-import { quota, quotaJSON, record, number, percent, timestamp, window } from "../quota.js";
-import { antigravityUserAgent, clientVersion } from "../client-versions.js";
+import { quota, quotaJSON, record, number, percent, resetTimestamp, window } from "../quota.js";
+import {
+  antigravityQuotaUserAgent,
+  antigravityUserAgent,
+  clientVersion,
+} from "../client-versions.js";
 import { prepareAntigravityRequest } from "./request.js";
 import { protocolError, requestBody } from "../../protocols/openai.js";
 
@@ -35,9 +39,15 @@ async function json(
   context: ProviderContext,
   url: string,
   init: RequestInit,
+  timeoutMs?: number,
 ): Promise<Result<ObjectValue>> {
+  const signal =
+    timeoutMs === undefined
+      ? context.signal
+      : AbortSignal.any([context.signal, AbortSignal.timeout(timeoutMs)]);
   try {
-    const response = await context.fetch(url, { ...init, signal: context.signal });
+    signal.throwIfAborted();
+    const response = await context.fetch(url, { ...init, signal });
     if (!response.ok) {
       if (url === tokenURL && response.status === 400) {
         try {
@@ -125,22 +135,27 @@ async function discover(
       text(currentTier.id) ??
       "free-tier";
     for (let attempt = 0; attempt < 5; attempt++) {
-      const onboard = await json(context, `${daily}onboardUser`, {
-        method: "POST",
-        headers: {
-          ...headers(accessToken),
-          "user-agent": `${antigravityUserAgent()} google-api-nodejs-client/10.3.0`,
-          "x-goog-api-client": "gl-node/22.21.1",
-        },
-        body: JSON.stringify({
-          tier_id: tier,
-          metadata: {
-            ide_type: "ANTIGRAVITY",
-            ide_version: clientVersion("antigravity"),
-            ide_name: "antigravity",
+      const onboard = await json(
+        context,
+        `${daily}onboardUser`,
+        {
+          method: "POST",
+          headers: {
+            ...headers(accessToken),
+            "user-agent": `${antigravityUserAgent()} google-api-nodejs-client/10.3.0`,
+            "x-goog-api-client": "gl-node/22.21.1",
           },
-        }),
-      });
+          body: JSON.stringify({
+            tier_id: tier,
+            metadata: {
+              ide_type: "ANTIGRAVITY",
+              ide_version: clientVersion("antigravity"),
+              ide_name: "antigravity",
+            },
+          }),
+        },
+        30_000,
+      );
       if (!onboard.ok) {
         return onboard;
       }
@@ -224,6 +239,72 @@ async function modelData(
     method: "POST",
     headers: headers(token),
     body: "{}",
+  });
+}
+
+// Follow the management-center buildAntigravityQuotaGroups contract: one window
+// per reported bucket, preserving group identity rather than expanding model IDs.
+function summaryWindows(payload: Record<string, unknown>): QuotaWindow[] {
+  const label = (value: unknown): string | null =>
+    typeof value === "string"
+      ? value.trim() || null
+      : typeof value === "number" && Number.isFinite(value)
+        ? String(value)
+        : null;
+  const groups = Array.isArray(payload.groups) ? payload.groups : [];
+  return groups.flatMap((value, groupIndex) => {
+    const group = record(value);
+    const name = label(group.displayName ?? group.display_name) ?? `Quota Group ${groupIndex + 1}`;
+    const id =
+      name
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, "-")
+        .replace(/^-+|-+$/g, "") || `quota-group-${groupIndex + 1}`;
+    const description = label(group.description);
+    return (Array.isArray(group.buckets) ? group.buckets : [])
+      .flatMap((value, bucketIndex) => {
+        const bucket = record(value);
+        const raw = bucket.remainingFraction ?? bucket.remaining_fraction;
+        const fraction =
+          number(raw) ??
+          (typeof raw === "string" && raw.trim().endsWith("%")
+            ? number(raw.trim().slice(0, -1)) === null
+              ? null
+              : Number(raw.trim().slice(0, -1)) / 100
+            : null);
+        if (fraction === null) return [];
+        const period = label(bucket.window);
+        const bucketId =
+          label(bucket.bucketId ?? bucket.bucket_id) ??
+          `${id}-${period ?? "bucket"}-${bucketIndex + 1}`;
+        const bucketDescription = label(bucket.description);
+        const bucketName =
+          label(bucket.displayName ?? bucket.display_name) ??
+          bucketDescription ??
+          period ??
+          bucketId;
+        const normalizedPeriod = period?.toLowerCase();
+        const durationSeconds = ["5h", "five-hour", "five_hour"].includes(normalizedPeriod ?? "")
+          ? 18000
+          : ["weekly", "week"].includes(normalizedPeriod ?? "")
+            ? 604800
+            : null;
+        return [
+          window(`${name}: ${bucketName}`, {
+            id: bucketId,
+            group: { id, name, ...(description ? { description } : {}) },
+            ...(bucketDescription ? { description: bucketDescription } : {}),
+            durationSeconds,
+            remainingPercent: percent(fraction * 100),
+            resetsAt: resetTimestamp(bucket.resetTime ?? bucket.reset_time),
+          }),
+        ];
+      })
+      .sort((a, b) => {
+        const order = (value: QuotaWindow): number =>
+          value.durationSeconds === 18000 ? 0 : value.durationSeconds === 604800 ? 1 : 2;
+        return order(a) - order(b) || a.name.localeCompare(b.name);
+      });
   });
 }
 
@@ -357,6 +438,8 @@ export const antigravity: ProviderAdapter = {
       projectId = text(state.credentials.project);
     if (!token || !projectId) return fail("auth-required", "Sign in to Antigravity first.");
     let last: Awaited<ReturnType<typeof quotaJSON>> | undefined;
+    let hadSuccess = false;
+    let priorityError: Extract<Awaited<ReturnType<typeof quotaJSON>>, { ok: false }> | undefined;
     for (const endpoint of [
       daily,
       "https://daily-cloudcode-pa.sandbox.googleapis.com/v1internal:",
@@ -364,43 +447,23 @@ export const antigravity: ProviderAdapter = {
     ]) {
       const result = await quotaJSON(context, `${endpoint}retrieveUserQuotaSummary`, {
         method: "POST",
-        headers: {
-          ...headers(token),
-          "user-agent": "antigravity/cli/1.0.13 (aidev_client; os_type=darwin; arch=arm64)",
-        },
+        headers: { ...headers(token), "user-agent": antigravityQuotaUserAgent() },
         body: JSON.stringify({ project: projectId }),
       });
       last = result;
+      if (context.signal.aborted) return fail("cancelled", "Quota request cancelled.");
       if (!result.ok) {
-        if (context.signal.aborted) return result;
+        if (result.error.status === 403 || result.error.status === 404) priorityError ??= result;
         continue;
       }
-      if (!Array.isArray(result.value.groups)) continue;
-      const windows = result.value.groups.flatMap((value) => {
-        const group = record(value);
-        return (Array.isArray(group.buckets) ? group.buckets : []).flatMap((value) => {
-          const bucket = record(value),
-            fraction = number(bucket.remainingFraction ?? bucket.remaining_fraction);
-          if (fraction === null) return [];
-          const period = String(bucket.window ?? "");
-          return [
-            window(
-              `${group.displayName ?? group.display_name ?? "quota"}: ${bucket.displayName ?? bucket.display_name ?? period}`,
-              {
-                remainingPercent: percent(fraction * 100),
-                resetsAt: timestamp(bucket.resetTime ?? bucket.reset_time),
-                durationSeconds: ["5h", "five-hour", "five_hour"].includes(period)
-                  ? 18000
-                  : ["weekly", "week"].includes(period)
-                    ? 604800
-                    : null,
-              },
-            ),
-          ];
-        });
-      });
-      return quota(windows);
+      hadSuccess = true;
+      const windows = summaryWindows(result.value);
+      // A successful empty endpoint does not preclude usable data on the next host.
+      if (windows.length) return quota(windows);
     }
+    // Model discovery describes availability, not independent account quota buckets.
+    if (hadSuccess) return quota([]);
+    if (priorityError) return priorityError;
     return last && !last.ok
       ? last
       : fail("provider-error", "Antigravity returned no quota groups.");

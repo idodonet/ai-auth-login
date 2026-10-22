@@ -263,18 +263,12 @@ function usage(value: Wire): Wire {
 function finish(reason: string): string {
   return reason === "tool_use"
     ? "tool_calls"
-    : reason === "max_tokens"
+    : ["max_tokens", "model_context_window_exceeded"].includes(reason)
       ? "length"
       : ["refusal", "sensitive"].includes(reason)
         ? "content_filter"
         : "stop";
 }
-const contextWindowError = {
-  message:
-    "Claude stopped because the conversation filled the model context window (stop_reason: model_context_window_exceeded).",
-  type: "invalid_request_error",
-  code: "context_length_exceeded",
-};
 async function convert(
   body: Wire,
   sendNative: SendNative,
@@ -319,8 +313,6 @@ async function convert(
     } catch {
       return unsupported("Invalid upstream Anthropic completion", 502);
     }
-    if (value.stop_reason.trim().toLowerCase() === "model_context_window_exceeded")
-      return Response.json({ error: contextWindowError }, { status: 400 });
     const blocks = value.content;
     const reasoningBlocks = blocks.filter(
       (b: Wire) => b.type === "thinking" || b.type === "redacted_thinking",
@@ -403,6 +395,9 @@ async function convert(
         yield encodeSSE(undefined, { error: value.error });
         return;
       }
+      // Completion is a protocol event. The HTTP connection may remain open
+      // after it, so waiting for EOF would leave a completed SDK stream hanging.
+      if (value.type === "message_stop") break;
       if (value.type === "message_start") {
         id = value.message.id;
         model = value.message.model ?? model;
@@ -468,12 +463,6 @@ async function convert(
         tokens = { ...tokens, ...value.usage };
         if (!value.delta.stop_reason) {
           continue;
-        }
-        if (
-          String(value.delta.stop_reason).trim().toLowerCase() === "model_context_window_exceeded"
-        ) {
-          yield encodeSSE(undefined, { error: contextWindowError });
-          return;
         }
         finished = true;
         yield chunk(

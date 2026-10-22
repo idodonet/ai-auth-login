@@ -86,6 +86,29 @@ function parameters(schema: Record<string, any>): Record<string, any> {
   const result = resolve(schema, new Set());
   return { ...result, type: result.type ?? "object" };
 }
+function quotaReset(detail: Record<string, unknown>): string | null {
+  let resetsAt: string | null = null;
+  for (const candidate of [detail.reset_at, detail.resetAt, detail.reset_time, detail.resetTime]) {
+    const numeric = number(candidate);
+    resetsAt =
+      numeric !== null
+        ? numeric > 0
+          ? timestamp(numeric >= 1e11 ? numeric / 1000 : numeric)
+          : null
+        : timestamp(candidate);
+    if (resetsAt !== null) break;
+  }
+  if (resetsAt === null) {
+    for (const candidate of [detail.reset_in, detail.resetIn, detail.ttl]) {
+      const resetIn = number(candidate);
+      if (resetIn !== null && resetIn > 0) {
+        resetsAt = timestamp(Date.now() / 1000 + resetIn);
+        if (resetsAt !== null) break;
+      }
+    }
+  }
+  return resetsAt;
+}
 function adapter(provider: "kimi" | "kimi-ai"): ProviderAdapter {
   const domain = provider === "kimi" ? "kimi.com" : "kimi.ai";
   const authURL = `https://auth.${domain}/api/oauth`;
@@ -304,48 +327,80 @@ function adapter(provider: "kimi" | "kimi-ai"): ProviderAdapter {
       ];
       const monthly = record(record(result.value.usages).limit_month_total),
         ratio = number(monthly.used_ratio);
-      const windows = rows.map((value, index) => {
+      const windows = rows.flatMap((value, index) => {
         const row = record(value),
-          detail = record(row.detail ?? row),
+          detail = record(row.detail && typeof row.detail === "object" ? row.detail : row),
           period = record(row.window);
         const limit = number(detail.limit),
           used = number(detail.used);
+        // A title/reset alone is not a quota observation (management buildKimiQuotaRows).
+        if (limit === null && used === null) return [];
         const remaining =
           number(detail.remaining) ??
           (limit !== null && used !== null ? Math.max(0, limit - used) : null);
-        const duration = number(period.duration ?? row.duration ?? detail.duration),
+        const duration = number(period.duration) ?? number(row.duration) ?? number(detail.duration),
           unit = String(period.timeUnit ?? row.timeUnit ?? detail.timeUnit ?? "")
+            .trim()
             .toLowerCase()
             .replace(/^time_unit_/, "");
         const scale =
           unit === "second" || unit === "seconds"
             ? 1
-            : unit === "minute" || unit === "minutes"
-              ? 60
-              : unit === "hour" || unit === "hours"
-                ? 3600
-                : unit === "day" || unit === "days"
-                  ? 86400
-                  : null;
-        const resetIn = number(detail.reset_in ?? detail.resetIn ?? detail.ttl);
-        return window(String(row.name ?? detail.name ?? `limit-${index + 1}`), {
-          limit,
-          remaining,
-          remainingPercent:
-            limit !== null && limit > 0 && remaining !== null
-              ? percent((remaining / limit) * 100)
-              : null,
-          durationSeconds: duration !== null && scale !== null ? duration * scale : null,
-          resetsAt:
-            timestamp(detail.reset_at ?? detail.resetAt ?? detail.reset_time ?? detail.resetTime) ??
-            (resetIn !== null && resetIn >= 0 ? timestamp(Date.now() / 1000 + resetIn) : null),
-        });
+            : unit === "hour" || unit === "hours"
+              ? 3600
+              : unit === "day" || unit === "days"
+                ? 86400
+                : unit === "week" || unit === "weeks"
+                  ? 604800
+                  : 60;
+        const explicitName = [
+          detail.name,
+          detail.title,
+          row.name,
+          row.title,
+          row.scope,
+          detail.scope,
+        ].find((candidate) => typeof candidate === "string" && candidate.trim());
+        const durationSeconds = duration !== null && duration > 0 ? duration * scale : null;
+        const durationLabel =
+          durationSeconds === null
+            ? null
+            : durationSeconds % 604800 === 0
+              ? `${durationSeconds / 604800}w`
+              : durationSeconds % 86400 === 0
+                ? `${durationSeconds / 86400}d`
+                : durationSeconds % 3600 === 0
+                  ? `${durationSeconds / 3600}h`
+                  : durationSeconds % 60 === 0
+                    ? `${durationSeconds / 60}m`
+                    : `${durationSeconds}s`;
+        const name =
+          typeof explicitName === "string"
+            ? explicitName.trim()
+            : durationLabel
+              ? `${durationLabel} limit`
+              : `limit-${index + 1}`;
+        return [
+          window(name, {
+            limit,
+            remaining,
+            remainingPercent:
+              limit !== null && limit > 0 && remaining !== null
+                ? percent((remaining / limit) * 100)
+                : null,
+            durationSeconds: durationSeconds ?? (row.name === "weekly" ? 604800 : null),
+            resetsAt: quotaReset(detail),
+          }),
+        ];
       });
       if (ratio !== null)
         windows.push(
           window("monthly", {
-            remainingPercent: percent((1 - ratio) * 100),
-            resetsAt: timestamp(monthly.reset_time),
+            // Match management buildKimiQuotaRows: rounded used percent and a
+            // nominal 30-day monthly period; the reported reset remains authoritative.
+            remainingPercent: percent(100 - Math.round(ratio * 100)),
+            durationSeconds: 30 * 86400,
+            resetsAt: quotaReset(monthly),
           }),
         );
       return quota(windows);

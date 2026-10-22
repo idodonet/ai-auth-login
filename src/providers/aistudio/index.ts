@@ -66,6 +66,8 @@ export function createProvider(): ProviderAdapter {
           let message: any;
           try {
             message = JSON.parse(raw.toString());
+            if (!message || typeof message !== "object" || Array.isArray(message))
+              throw new Error("Invalid relay message");
           } catch {
             ws.close(1008);
             return;
@@ -131,12 +133,15 @@ export function createProvider(): ProviderAdapter {
     return new Promise<Response>((resolve, reject) => {
       let controller: ReadableStreamDefaultController<Uint8Array> | undefined;
       let settled = false;
+      let finished = false;
       const cleanup = () => {
+        finished = true;
         clearTimeout(timer);
         request.signal.removeEventListener("abort", abort);
         pending.delete(id);
       };
       const failure = (error: Error) => {
+        if (finished) return;
         cleanup();
         if (settled) {
           controller?.error(error);
@@ -195,49 +200,48 @@ export function createProvider(): ProviderAdapter {
               ) {
                 throw new Error("Invalid relay response");
               }
-              settled = true;
               if (message.type === "http_response") {
                 if (typeof payload.body !== "string") {
                   throw new Error("Invalid relay body");
                 }
+                const response = new Response(
+                  payload.status === 204 || payload.status === 205 || payload.status === 304
+                    ? null
+                    : payload.body,
+                  { status: payload.status, headers: headers(payload.headers) },
+                );
+                settled = true;
                 cleanup();
-                resolve(
-                  new Response(
-                    payload.status === 204 || payload.status === 205 || payload.status === 304
-                      ? null
-                      : payload.body,
-                    { status: payload.status, headers: headers(payload.headers) },
-                  ),
-                );
+                resolve(response);
               } else {
-                resolve(
-                  new Response(
-                    new ReadableStream<Uint8Array>(
-                      {
-                        start(c) {
-                          controller = c;
-                        },
-                        cancel() {
-                          cancel();
-                          cleanup();
-                        },
+                const response = new Response(
+                  new ReadableStream<Uint8Array>(
+                    {
+                      start(c) {
+                        controller = c;
                       },
-                      { highWaterMark: 8 * 1024 * 1024, size: (chunk) => chunk.byteLength },
-                    ),
-                    { status: payload.status, headers: headers(payload.headers) },
+                      cancel() {
+                        cancel();
+                        cleanup();
+                      },
+                    },
+                    { highWaterMark: 8 * 1024 * 1024, size: (chunk) => chunk.byteLength },
                   ),
+                  { status: payload.status, headers: headers(payload.headers) },
                 );
+                settled = true;
+                resolve(response);
               }
             } else if (message.type === "stream_chunk") {
               if (!controller || typeof payload.data !== "string") {
                 throw new Error("Invalid relay stream");
               }
               // ponytail: bounded 8 MiB queue; cancel slow consumers rather than retain unbounded browser data.
-              if ((controller.desiredSize ?? 0) < payload.data.length) {
-                cancel();
+              const chunk = new TextEncoder().encode(payload.data);
+              if ((controller.desiredSize ?? 0) < chunk.byteLength) {
                 throw new Error("Relay stream consumer too slow");
               }
-              controller.enqueue(new TextEncoder().encode(payload.data));
+              controller.enqueue(chunk);
             } else if (message.type === "stream_end") {
               if (!controller) {
                 throw new Error("Invalid relay stream");
@@ -246,6 +250,7 @@ export function createProvider(): ProviderAdapter {
               cleanup();
             }
           } catch (error) {
+            cancel();
             failure(error instanceof Error ? error : new Error("Invalid relay message"));
           }
         },
@@ -383,9 +388,11 @@ export function createProvider(): ProviderAdapter {
         return ok(models);
       } catch {
         return fail(
-          "network-error",
-          "Connect the AI Studio browser companion to retrieve models.",
-          true,
+          context.signal.aborted ? "cancelled" : "network-error",
+          context.signal.aborted
+            ? "AI Studio model discovery was cancelled."
+            : "Connect the AI Studio browser companion to retrieve models.",
+          !context.signal.aborted,
         );
       }
     },

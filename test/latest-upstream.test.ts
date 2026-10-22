@@ -345,27 +345,25 @@ test("latest upstream: Claude Responses terminal stop reasons without HTTP EOF",
         });
         assert.ok(ready.ok);
         const sdk = ready.value;
-        try {
-          let out: any = await sdk.responses.create({
-            model: "claude-sonnet-4-6",
-            input: "hi",
-            stream,
-          });
-          if (stream) {
-            let final: any;
-            for await (const e of out) {
-              if (e.type === "response.failed") final = e.response;
-              if (["response.completed", "response.incomplete"].includes(e.type))
-                final = e.response;
-            }
-            out = final;
+        let out: any = await sdk.responses.create({
+          model: "claude-sonnet-4-6",
+          input: "hi",
+          stream,
+        });
+        if (stream) {
+          let final: any;
+          for await (const e of out) {
+            if (e.type === "response.failed") final = e.response;
+            if (["response.completed", "response.incomplete"].includes(e.type)) final = e.response;
           }
-          if (reason === "pause_turn") assert.equal(out.end_turn, false);
-          if (reason === "refusal") assert.equal(out.status, "incomplete");
-          if (reason === "model_context_window_exceeded") assert.equal(out.status, "failed");
-        } catch (e: any) {
-          if (reason !== "model_context_window_exceeded") throw e;
-          assert.match(e.message, /context window|context_length/);
+          out = final;
+        }
+        if (reason === "pause_turn") assert.equal(out.end_turn, false);
+        if (reason === "refusal") assert.equal(out.status, "incomplete");
+        if (reason === "model_context_window_exceeded") {
+          // CLIProxyAPI v8.0.39 maps this terminal reason to an incomplete response.
+          assert.equal(out.status, "incomplete");
+          assert.equal(out.incomplete_details?.reason, "max_output_tokens");
         }
         assert.equal(calls, 1);
       } finally {

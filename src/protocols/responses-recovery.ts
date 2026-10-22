@@ -1,4 +1,29 @@
 import type { JSONBody } from "./openai.js";
+import { reasoningPrefix, seal, unseal } from "./capsules.js";
+
+/** Recovery joins generations whose visible text signatures have different contexts. */
+export function withoutRecoveredTextSignatures(item: JSONBody): JSONBody {
+  const result = { ...item };
+  delete result.gemini_text_parts;
+  if (
+    result.type === "reasoning" &&
+    typeof result.encrypted_content === "string" &&
+    result.encrypted_content.startsWith(reasoningPrefix)
+  ) {
+    try {
+      const carrier = unseal(reasoningPrefix, result.encrypted_content);
+      if ("gemini_text_parts" in carrier) {
+        delete carrier.gemini_text_parts;
+        result.encrypted_content = seal(reasoningPrefix, carrier);
+      }
+    } catch {
+      // Malformed private state cannot be replayed, but must not turn a
+      // successfully recovered visible answer into a storage error.
+      delete result.encrypted_content;
+    }
+  }
+  return result;
+}
 
 /** Keep a single Responses event timeline while appending continuation messages. */
 export class ResponsesRecovery {
@@ -11,6 +36,7 @@ export class ResponsesRecovery {
   private sequence = 0;
   private ids = new Map<string, string>();
   private finished = new Set<number>();
+  private recovering = false;
 
   accept(value: JSONBody, retry: boolean): JSONBody | undefined {
     const type = value.type;
@@ -23,7 +49,9 @@ export class ResponsesRecovery {
     if (retry && ["response.created", "response.in_progress"].includes(type)) return;
     if (typeof value.output_index === "number") value.output_index += this.offset;
     if (value.item) {
-      const item = value.item;
+      const item = (value.item = this.recovering
+        ? withoutRecoveredTextSignatures(value.item)
+        : value.item);
       if (type === "response.output_item.added") {
         const id = this.items.some((prior) => prior.id === item.id)
           ? `${item.id}_recovery_${this.offset}`
@@ -63,7 +91,10 @@ export class ResponsesRecovery {
     if (["response.completed", "response.incomplete"].includes(type)) {
       this.terminal = true;
       for (const [index, output] of (value.response.output ?? []).entries()) {
-        this.items[this.offset + index] = { ...output, id: this.ids.get(output.id) ?? output.id };
+        this.items[this.offset + index] = {
+          ...(this.recovering ? withoutRecoveredTextSignatures(output) : output),
+          id: this.ids.get(output.id) ?? output.id,
+        };
       }
       value.response.output = structuredClone(this.items);
     }
@@ -71,6 +102,8 @@ export class ResponsesRecovery {
   }
 
   *continue(): Generator<JSONBody> {
+    this.recovering = true;
+    this.items = this.items.map(withoutRecoveredTextSignatures);
     for (let index = this.offset; index < this.items.length; index++) {
       const item = this.items[index];
       if (!item || this.finished.has(index)) continue;

@@ -135,9 +135,30 @@ no numeric quota source for that credential type. A provider descriptor's
 `quota: true` means an implementation exists; check the returned `supported`
 for the current connection. Subscription quota supports Codex OAuth,
 Claude OAuth, Antigravity, xAI OAuth billing, Kimi/Kimi AI, Meta device login,
-and Devin. Monetary amounts use `usd-cents`; other unknown units remain `null`.
-`resetsAt` is an ISO timestamp for local
-countdowns. `getStats()` counts upstream SDK request attempts, including SDK retries and
+and Devin. The returned fields distinguish different observations:
+
+- `windows`: subscription limits. Optional `id`, `group`, `description`, and
+  `scope` preserve bucket identity and shared feature scope. A scope is not
+  necessarily a model ID. Antigravity emits one window per reported bucket,
+  not per catalog model; additional groups are preserved dynamically.
+- `balances`: financial balances or spending budgets, with explicit `credits`,
+  `usd-cents`, or `usd` units and optional `unlimited` status.
+- `usageBreakdown`: product usage shares (`usedPercent`), not independent
+  remaining quotas.
+- `warnings`: partial source failures, with a source label and sanitized message,
+  when another source still returned usable data.
+
+Optional arrays may be absent. Unknown values remain `null`; zero means zero.
+`resetsAt` is an ISO timestamp for local countdowns. Consumers that previously
+rendered financial rows from `windows` must also render `balances`; xAI product
+rows now come from `usageBreakdown`. Raw provider labels, including xAI's
+`USAGE_PERIOD_TYPE_WEEKLY`, are retained.
+
+A quota operation has a 60-second total deadline including authentication wait.
+Individual JSON quota attempts have 15-second deadlines. Closing or logging out
+of a session cancels its owned quota wait; a timed-out quota caller does not
+cancel a shared authentication refresh still needed by another caller.
+`getStats()` counts upstream SDK request attempts, including SDK retries and
 resource operations such as video retrieval/download;
 account, quota, and model discovery requests are excluded.
 

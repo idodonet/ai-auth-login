@@ -38,7 +38,10 @@ test("Claude revoked refresh reports public reauthentication status", async () =
 test("Claude refresh retains login timestamp and uses JSON control-plane request", async () => {
   const ctx = context(async (input, init) => {
     assert.equal(String(input), "https://platform.claude.com/v1/oauth/token");
-    assert.equal(new Headers(init?.headers).get("authorization"), null);
+    const headers = new Headers(init?.headers);
+    assert.equal(headers.get("authorization"), null);
+    assert.equal(headers.get("accept-encoding"), "gzip, compress, deflate, br");
+    assert.equal(headers.get("connection"), "close");
     const body = JSON.parse(String(init?.body));
     assert.equal(body.grant_type, "refresh_token");
     assert.equal(body.refresh_token, "refresh");

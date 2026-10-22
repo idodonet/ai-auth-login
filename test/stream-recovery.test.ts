@@ -94,9 +94,14 @@ for (const provider of [
       if (provider === "claude") {
         if (retry) assert.equal(body.messages[1].content[0].text, "Hel");
         return sse([
-          { type: "message_start", message: { id: "m", usage: {} } },
+          { type: "message_start", message: { id: "m", model: "fixture", usage: {} } },
           { type: "content_block_delta", delta: { type: "text_delta", text } },
-          ...(retry ? [{ type: "message_delta", delta: { stop_reason: "end_turn" } }] : []),
+          ...(retry
+            ? [
+                { type: "message_delta", delta: { stop_reason: "end_turn" } },
+                { type: "message_stop" },
+              ]
+            : []),
         ]);
       }
       if (["codex", "xai", "meta"].includes(provider)) {

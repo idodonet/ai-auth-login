@@ -153,3 +153,39 @@ test("Meta request preparation skips mint; forced refresh remints once", async (
   assert.equal(refreshed.ok && refreshed.value.credentials.apiKey, "fresh");
   assert.equal(mints, 1);
 });
+
+// Management-center 714de076 tests/metaQuotaParser.test.ts: valid missing usage is unknown.
+test("Meta quota rejects nonpositive resets, preserves zero, and does not retain minted secrets", async () => {
+  const result = await meta.getQuota(
+    credentials,
+    context(async (_url, init) => {
+      assert.equal(init?.body, "{}");
+      return Response.json({
+        api_key: "must-not-escape",
+        user_email: "private@example.invalid",
+        subs_usage: {
+          window: { used_percent: 0, resets_at: 0, window_duration_mins: 300 },
+          weekly: { used_percent: 100, resets_at: -1 },
+        },
+      });
+    }),
+  );
+  assert.ok(result.ok);
+  assert.deepEqual(
+    result.value.windows.map((item) => [item.remainingPercent, item.resetsAt]),
+    [
+      [100, null],
+      [0, null],
+    ],
+  );
+  assert.doesNotMatch(JSON.stringify(result), /must-not-escape|private@example/);
+  const empty = await meta.getQuota(
+    credentials,
+    context(async () => Response.json({})),
+  );
+  assert.ok(empty.ok);
+  assert.deepEqual(
+    empty.value.windows.map((item) => item.remainingPercent),
+    [null, null],
+  );
+});

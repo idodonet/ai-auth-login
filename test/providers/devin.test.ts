@@ -3,6 +3,7 @@ import test from "node:test";
 import { devin, parseUserStatus, decodeProto } from "../../src/providers/devin/index.js";
 import { chatCompletionToResponse } from "../../src/protocols/responses.js";
 import { ProviderSession } from "../../src/session.js";
+import { NativeTransport } from "../../src/native.js";
 import { encodeState } from "../../src/state.js";
 import type { ProviderContext, CredentialState } from "../../src/providers/contract.js";
 const state: CredentialState = {
@@ -12,7 +13,15 @@ const state: CredentialState = {
 };
 const b = (n: number, value: Uint8Array | string) => {
   const raw = typeof value === "string" ? new TextEncoder().encode(value) : value;
-  return Uint8Array.from([n * 8 + 2, raw.length, ...raw]);
+  const varint = (value: number) => {
+    const out: number[] = [];
+    do {
+      out.push((value % 128) | (value >= 128 ? 128 : 0));
+      value = Math.floor(value / 128);
+    } while (value);
+    return out;
+  };
+  return Uint8Array.from([...varint(n * 8 + 2), ...varint(raw.length), ...raw]);
 };
 const join = (...parts: Uint8Array[]) => Uint8Array.from(parts.flatMap((p) => [...p]));
 
@@ -285,5 +294,259 @@ test("Devin preserves thinking and incomplete or filtered native completion reas
         assert.equal(translated.output[0].summary[0].text, "Thinking more");
       }
     }
+  }
+});
+
+// Management-center 714de076 hasDevinQuotaObservation rejects an entirely unknown response.
+test("Devin quota rejects empty observations without rejecting explicit zero", async () => {
+  const read = (payload: Uint8Array) =>
+    devin.getQuota(state, {
+      signal: new AbortController().signal,
+      fetch: async () => new Response(Buffer.from(payload)),
+    });
+  const empty = await read(b(1, b(7, "account@example.invalid")));
+  assert.equal(empty.ok, false);
+  if (!empty.ok) assert.equal(empty.error.code, "provider-error");
+  const zero = await read(b(1, b(13, Uint8Array.from([112, 0]))));
+  assert.ok(zero.ok);
+  assert.equal(zero.value.windows[0]?.remainingPercent, 0);
+  assert.equal(zero.value.windows[1]?.remainingPercent, null);
+});
+
+test("Devin delegates supported native request fields to the Go payload preparation", async () => {
+  let prepared = false;
+  const response = await devin.execute(
+    new Request("https://internal/v1/chat/completions", {
+      method: "POST",
+      body: JSON.stringify({
+        model: "swe-2",
+        top_p: 0.8,
+        messages: [{ role: "user", content: "hello" }],
+      }),
+    }),
+    state,
+    {
+      signal: new AbortController().signal,
+      prepareDevin: async (body) => {
+        prepared = true;
+        assert.equal((body as Record<string, unknown>).top_p, 0.8);
+        return {
+          status: 200,
+          url: "https://server.codeium.com/test",
+          headers: [],
+          body: new Uint8Array([1, 2, 3]),
+        };
+      },
+      fetch: async (_url, init) => {
+        assert.deepEqual([...new Uint8Array(init?.body as Buffer)], [1, 2, 3]);
+        return new Response(Buffer.from([2, 0, 0, 0, 2, 123, 125]));
+      },
+    },
+  );
+  assert.equal(prepared, true);
+  assert.equal(response.status, 200);
+});
+
+test("Devin tool continuations omit duplicate names, accept omitted IDs, and preserve repeated text", async () => {
+  const frame = (payload: Uint8Array) =>
+    join(Uint8Array.from([0, 0, 0, 0, payload.length]), payload);
+  const payload = join(
+    frame(join(b(3, "hello"), b(3, " world"))),
+    frame(b(6, join(b(1, "call1"), b(2, "weather"), b(3, '{"city":')))),
+    frame(b(6, join(b(1, "call1"), b(2, "weather"), b(3, '"Paris"')))),
+    frame(b(6, b(4, "}"))),
+    Uint8Array.from([2, 0, 0, 0, 2, 123, 125]),
+  );
+  for (const stream of [true, false]) {
+    const response = await devin.execute(
+      new Request("https://internal/v1/chat/completions", {
+        method: "POST",
+        body: JSON.stringify({
+          model: "swe-2",
+          stream,
+          messages: [{ role: "user", content: "hello" }],
+        }),
+      }),
+      state,
+      {
+        signal: new AbortController().signal,
+        fetch: async () => new Response(Buffer.from(payload)),
+      },
+    );
+    assert.equal(response.status, 200);
+    if (stream) {
+      const events = (await response.text())
+        .split("\n")
+        .filter((line) => line.startsWith("data: {"))
+        .map((line) => JSON.parse(line.slice(6)));
+      const tools = events.flatMap((event) => event.choices[0]?.delta?.tool_calls ?? []);
+      assert.deepEqual(
+        tools.map((tool) => tool.index),
+        [0, 0, 0],
+      );
+      assert.equal(tools.map((tool) => tool.function.name ?? "").join(""), "weather");
+      assert.equal(tools.map((tool) => tool.function.arguments).join(""), '{"city":"Paris"}');
+    } else {
+      const message = (await response.json()).choices[0].message;
+      assert.equal(message.content, "hello world");
+      assert.equal(message.tool_calls.length, 1);
+      assert.equal(message.tool_calls[0].function.name, "weather");
+      assert.equal(message.tool_calls[0].function.arguments, '{"city":"Paris"}');
+    }
+  }
+});
+
+// CLIProxyAPI v8.0.39: helpers/devin_wire.go fields 9/10/21 and
+// devin_executor.go supplementSignaturesFromOriginal reads signed thinking content.
+test("Devin preserves complete reasoning signatures and supplies them to native replay", async () => {
+  const frame = (payload: Uint8Array) =>
+    join(Uint8Array.from([0, 0, 0, 0, payload.length]), payload);
+  const complete = join(
+    frame(join(b(9, "Think"), b(10, "sealed.v1."))),
+    frame(join(b(9, " more"), b(10, "signature"), b(21, "sealed"), b(3, "Answer"))),
+    Uint8Array.from([2, 0, 0, 0, 2, 123, 125]),
+  );
+  const blocks = [
+    {
+      type: "thinking",
+      thinking: "Think more",
+      signature: "sealed.v1.signature",
+      signature_type: "sealed",
+    },
+  ];
+  let message: any;
+  for (const stream of [true, false]) {
+    const response = await devin.execute(
+      new Request("https://internal/v1/chat/completions", {
+        method: "POST",
+        body: JSON.stringify({
+          model: "swe-2",
+          stream,
+          messages: [{ role: "user", content: "hello" }],
+        }),
+      }),
+      state,
+      {
+        signal: new AbortController().signal,
+        fetch: async () => new Response(Buffer.from(complete)),
+      },
+    );
+    if (stream) {
+      const events = (await response.text())
+        .split("\n")
+        .filter((line) => line.startsWith("data: {"))
+        .map((line) => JSON.parse(line.slice(6)));
+      assert.deepEqual(
+        events.flatMap((event) => event.choices[0]?.delta?.reasoning_blocks ?? []),
+        blocks,
+      );
+      const signed = events.findIndex((event) => event.choices[0]?.delta?.reasoning_blocks);
+      const stopped = events.findIndex((event) => event.choices[0]?.finish_reason);
+      assert.ok(signed >= 0 && stopped > signed);
+    } else {
+      message = (await response.json()).choices[0].message;
+      assert.equal(message.reasoning_content, "Think more");
+      assert.deepEqual(message.reasoning_blocks, blocks);
+      const converted = chatCompletionToResponse(
+        {
+          id: "completed",
+          model: "swe-2",
+          choices: [{ message, finish_reason: "stop" }],
+        },
+        { model: "swe-2" },
+      );
+      assert.ok(converted.output.find((item: any) => item.type === "reasoning")?.encrypted_content);
+    }
+  }
+  let prepared = 0;
+  const ctx: ProviderContext = {
+    signal: new AbortController().signal,
+    prepareDevin: async (body) => {
+      prepared++;
+      const assistant = (body as any).messages[1];
+      assert.deepEqual(assistant.content, [...blocks, { type: "text", text: "Answer" }]);
+      return {
+        status: 200,
+        url: "https://server.codeium.com/test",
+        headers: [],
+        body: new Uint8Array(),
+      };
+    },
+    fetch: async () => new Response(Buffer.from([2, 0, 0, 0, 2, 123, 125])),
+  };
+  const resume = (assistant: any) =>
+    new Request("https://internal/v1/chat/completions", {
+      method: "POST",
+      body: JSON.stringify({
+        model: "swe-2",
+        messages: [
+          { role: "user", content: "hello" },
+          assistant,
+          { role: "user", content: "continue" },
+        ],
+      }),
+    });
+  assert.equal((await devin.execute(resume(message), state, ctx)).status, 200);
+  assert.equal(
+    (await devin.execute(resume({ ...message, reasoning_content: "changed" }), state, ctx)).status,
+    400,
+  );
+  assert.equal(prepared, 1);
+});
+
+test("Devin signed replay reaches real Go preparation as native thinking and signature fields", async () => {
+  const native = new NativeTransport();
+  let checked = false;
+  try {
+    const response = await devin.execute(
+      new Request("https://internal/v1/chat/completions", {
+        method: "POST",
+        body: JSON.stringify({
+          model: "swe-2",
+          top_p: 0.8,
+          messages: [
+            { role: "user", content: "hello" },
+            {
+              role: "assistant",
+              content: "answer",
+              reasoning_content: "Thinking",
+              reasoning_blocks: [
+                {
+                  type: "thinking",
+                  thinking: "Thinking",
+                  signature: "sealed.v1.fixture",
+                  signature_type: "sealed",
+                },
+              ],
+            },
+            { role: "user", content: "continue" },
+          ],
+        }),
+      }),
+      state,
+      {
+        signal: AbortSignal.timeout(10_000),
+        prepareDevin: native.prepareDevin.bind(native),
+        fetch: async (_url, init) => {
+          const raw = new Uint8Array(init?.body as Buffer);
+          const prompts = (decodeProto(raw.slice(5)).get(3) ?? []).map((prompt) =>
+            decodeProto(prompt as Uint8Array),
+          );
+          const assistant = prompts.find((prompt) => prompt.get(2)?.[0] === 2);
+          assert.ok(assistant);
+          const value = (field: number) =>
+            new TextDecoder().decode(assistant.get(field)?.[0] as Uint8Array);
+          assert.equal(value(11), "Thinking");
+          assert.equal(value(12), "sealed.v1.fixture");
+          assert.equal(value(18), "sealed");
+          checked = true;
+          return new Response(Buffer.from([2, 0, 0, 0, 2, 123, 125]));
+        },
+      },
+    );
+    assert.equal(response.status, 200);
+    assert.equal(checked, true);
+  } finally {
+    await native.close();
   }
 });

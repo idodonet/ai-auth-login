@@ -232,3 +232,99 @@ test("Kimi inlines local tool schema references and rejects recursion before sen
   );
   assert.equal(calls, 1);
 });
+
+// Based on management-center 714de076 tests/kimiQuotaOrder.test.ts and buildKimiQuotaRows.
+test("Kimi quota preserves upstream limit order and excludes empty observations on both domains", async () => {
+  for (const adapter of [kimi, kimiAI]) {
+    const state: CredentialState = {
+      provider: adapter.descriptor.id,
+      authenticatedAt: null,
+      credentials: { apiKey: "key" },
+    };
+    const result = await adapter.getQuota(
+      state,
+      context(async (url) => {
+        assert.equal(
+          url,
+          `https://api.${adapter === kimi ? "kimi.com" : "kimi.ai"}/coding/v1/usages`,
+        );
+        return json({
+          limits: [
+            {
+              detail: {
+                used: "2",
+                limit: "100",
+                remaining: "98",
+                resetTime: "2099-07-31T06:59:23.136523Z",
+              },
+              window: { duration: 300, timeUnit: "TIME_UNIT_MINUTE" },
+            },
+            { title: "not an observation", detail: { resetTime: "2099-07-31T00:00:00Z" } },
+            {
+              title: " Week pool ",
+              detail: { used: 0, limit: 100 },
+              window: { duration: 1, timeUnit: " TIME_UNIT_WEEK " },
+            },
+            { detail: { title: " Short pool ", used: 2, limit: 10 }, window: { duration: 60 } },
+          ],
+          usage: {
+            used: "1",
+            limit: "100",
+            remaining: "99",
+            resetTime: "2099-08-06T13:59:23.136523Z",
+          },
+          usages: { limit_month_total: { used_ratio: 0.2529, reset_time: "2099-09-01T00:00:00Z" } },
+        });
+      }),
+    );
+    assert.ok(result.ok);
+    assert.deepEqual(
+      result.value.windows.map((item) => item.name),
+      ["5h limit", "Week pool", "Short pool", "weekly", "monthly"],
+    );
+    assert.deepEqual(
+      result.value.windows.map((item) => item.remainingPercent),
+      [98, 100, 80, 99, 75],
+    );
+    assert.deepEqual(
+      result.value.windows.map((item) => item.durationSeconds),
+      [18000, 604800, 3600, 604800, 2592000],
+    );
+    assert.equal(result.value.windows[0]?.resetsAt, "2099-07-31T06:59:23.136Z");
+    const empty = await adapter.getQuota(
+      state,
+      context(async () => json({ limits: [{}, { detail: {} }], usage: {} })),
+    );
+    assert.ok(empty.ok);
+    assert.deepEqual(empty.value.windows, []);
+  }
+});
+
+test("Kimi quota falls through malformed reset aliases and handles Unix seconds and milliseconds", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: 1800000000000 });
+  const result = await kimi.getQuota(
+    { provider: "kimi", authenticatedAt: null, credentials: { apiKey: "key" } },
+    context(async () =>
+      json({
+        limits: [
+          { detail: { limit: 10, used: 0, reset_at: "bad", resetTime: "2099-01-01T00:00:00Z" } },
+          { detail: { limit: 10, used: 0, reset_in: "bad", resetIn: 120 } },
+          { detail: { limit: 10, used: 0, reset_at: "1900000000" } },
+          { detail: { limit: 10, used: 0, reset_at: 1900000000000 } },
+          { detail: { limit: 10, used: 0, reset_in: 0 } },
+        ],
+      }),
+    ),
+  );
+  assert.ok(result.ok);
+  assert.deepEqual(
+    result.value.windows.map((item) => item.resetsAt),
+    [
+      "2099-01-01T00:00:00.000Z",
+      new Date(1800000120000).toISOString(),
+      new Date(1900000000000).toISOString(),
+      new Date(1900000000000).toISOString(),
+      null,
+    ],
+  );
+});

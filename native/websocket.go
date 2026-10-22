@@ -1,6 +1,6 @@
 package main
 
-// Default dialer policy follows CLIProxyAPI 20c9095's
+// Default dialer policy follows CLIProxyAPI ceb045a's
 // codex_websockets_connection.go and xai_websockets_executor.go.
 import (
 	"context"

@@ -38,6 +38,13 @@ import type {
   TokenCount,
 } from "./types.js";
 
+interface CredentialRefresh {
+  promise: Promise<Result<AuthStatus>>;
+  controller: AbortController;
+  waiters: number;
+  settled: boolean;
+}
+
 export class ProviderSession {
   private state: CredentialState | null = null;
   private restoreFailure: "missing-state" | "invalid-state" | "unsupported-state-version" =
@@ -46,7 +53,7 @@ export class ProviderSession {
   private closed = false;
   private generation = 0;
   private revision = 0;
-  private refresh = new Map<string, Promise<Result<AuthStatus>>>();
+  private refresh = new Map<string, CredentialRefresh>();
   private listeners = new Set<(state: SavedState | null) => void>();
   private controllers = new Set<AbortController>();
   private logins = new Set<() => void>();
@@ -249,9 +256,44 @@ export class ProviderSession {
   async checkAuth(): Promise<Result<AuthStatus>> {
     return this.checkCredentials();
   }
+  private async awaitResult<T>(
+    promise: Promise<Result<T>>,
+    signal?: AbortSignal,
+  ): Promise<Result<T>> {
+    if (!signal) return promise;
+    if (signal.aborted) {
+      void promise.catch(() => {});
+      return fail("cancelled", "Operation was cancelled.");
+    }
+    let abort!: () => void;
+    const cancelled = new Promise<Result<T>>((resolve) => {
+      abort = () => resolve(fail("cancelled", "Operation was cancelled."));
+      signal.addEventListener("abort", abort, { once: true });
+    });
+    try {
+      return await Promise.race([promise, cancelled]);
+    } finally {
+      signal.removeEventListener("abort", abort);
+    }
+  }
+  private async awaitRefresh(
+    refresh: CredentialRefresh,
+    signal?: AbortSignal,
+  ): Promise<Result<AuthStatus>> {
+    refresh.waiters++;
+    try {
+      return await this.awaitResult(refresh.promise, signal);
+    } finally {
+      refresh.waiters--;
+      // A quota deadline owns only its wait, not another caller's token refresh.
+      if (refresh.waiters === 0 && !refresh.settled)
+        refresh.controller.abort(new DOMException("No credential waiters remain", "AbortError"));
+    }
+  }
   private async checkCredentials(
     fetch?: typeof globalThis.fetch,
     options: { validate?: boolean; forceRefresh?: boolean } = { validate: true },
+    signal?: AbortSignal,
   ): Promise<Result<AuthStatus>> {
     if (this.closed) {
       return fail("closed", "Session is closed.");
@@ -259,24 +301,28 @@ export class ProviderSession {
     if (!this.state) {
       return ok({ valid: false, reason: this.restoreFailure });
     }
+    if (signal?.aborted) return fail("cancelled", "Operation was cancelled.");
+    const generation = this.generation;
     const key = JSON.stringify(options);
     const pending = this.refresh.get(key);
     if (pending) {
-      return pending;
+      const result = await this.awaitRefresh(pending, signal);
+      return this.stale(generation) ?? result;
     }
     const other = this.refresh.values().next().value;
     if (other) {
       const before = this.exportState();
-      const result = await other;
+      const result = await this.awaitRefresh(other, signal);
+      const stale = this.stale(generation);
+      if (stale) return stale;
       if (!result.ok || !result.value.valid) {
         return result;
       }
       if (options.validate || (options.forceRefresh && before === this.exportState())) {
-        return this.checkCredentials(fetch, options);
+        return this.checkCredentials(fetch, options, signal);
       }
       return result;
     }
-    const generation = this.generation;
     const revision = this.revision;
     const state = structuredClone(this.state);
     const adapter = this.getAdapter(state.provider);
@@ -284,7 +330,7 @@ export class ProviderSession {
       return fail("invalid-state", "Saved provider is unavailable.");
     }
     const operation = this.context(fetch);
-    const promise = (async (): Promise<Result<AuthStatus>> => {
+    const task = (async (): Promise<Result<AuthStatus>> => {
       try {
         let checked = await this.safe(
           () => adapter.checkAuth(state, operation.context, { ...options, validate: false }),
@@ -333,19 +379,25 @@ export class ProviderSession {
           this.state = structuredClone(checked.value);
           this.emit();
         }
-        return ok({ valid: true });
+        return this.stale(generation, revision) ?? ok({ valid: true });
       } finally {
         operation.finish();
       }
     })();
-    this.refresh.set(key, promise);
-    try {
-      return await promise;
-    } finally {
-      if (this.refresh.get(key) === promise) {
-        this.refresh.delete(key);
-      }
-    }
+    const entry: CredentialRefresh = {
+      promise: this.awaitResult(task, operation.context.signal),
+      controller: operation.controller,
+      waiters: 0,
+      settled: false,
+    };
+    entry.promise = entry.promise.finally(() => {
+      entry.settled = true;
+      operation.finish();
+      if (this.refresh.get(key) === entry) this.refresh.delete(key);
+    });
+    this.refresh.set(key, entry);
+    const result = await this.awaitRefresh(entry, signal);
+    return this.stale(generation) ?? result;
   }
 
   async beginAuth(provider: ProviderInput, options?: AuthOptions): Promise<Result<AuthSession>> {
@@ -480,21 +532,27 @@ export class ProviderSession {
       context: ProviderContext,
     ) => Promise<Result<T>>,
     fetch?: typeof globalThis.fetch,
+    timeout = 600_000,
   ): Promise<Result<T>> {
-    const auth = await this.checkCredentials(fetch, { validate: false });
-    if (!auth.ok) {
-      return auth;
-    }
-    if (!auth.value.valid || !this.state) {
-      return fail("auth-required", "Authenticate this session first.");
-    }
+    if (this.closed) return fail("closed", "Session is closed.");
     const generation = this.generation;
-    const state = structuredClone(this.state);
-    const adapter = this.getAdapter(state.provider)!;
-    const operation = this.context(fetch);
+    const operation = this.context(fetch, undefined, timeout);
     try {
-      const result = await this.safe(
-        () => action(adapter, state, operation.context),
+      const auth = await this.checkCredentials(
+        fetch,
+        { validate: false },
+        operation.context.signal,
+      );
+      const stale = this.stale(generation);
+      if (stale) return stale;
+      if (!auth.ok) return auth;
+      if (!auth.value.valid || !this.state)
+        return fail("auth-required", "Authenticate this session first.");
+      if (operation.context.signal.aborted) return fail("cancelled", "Operation was cancelled.");
+      const state = structuredClone(this.state);
+      const adapter = this.getAdapter(state.provider)!;
+      const result = await this.awaitResult(
+        this.safe(() => action(adapter, state, operation.context), operation.context.signal),
         operation.context.signal,
       );
       return this.stale(generation) ?? result;
@@ -506,7 +564,11 @@ export class ProviderSession {
     return this.read((adapter, state, context) => adapter.getAccount(state, context));
   }
   async getQuota(): Promise<Result<Quota>> {
-    return this.read((adapter, state, context) => adapter.getQuota(state, context));
+    return this.read(
+      (adapter, state, context) => adapter.getQuota(state, context),
+      undefined,
+      60_000,
+    );
   }
   async listModels(): Promise<Result<readonly Model[]>> {
     return this.read((adapter, state, context) => adapter.listModels(state, context));
@@ -515,11 +577,13 @@ export class ProviderSession {
   async openResponsesSocket(
     options: { signal?: AbortSignal; headers?: HeadersInit } = {},
   ): Promise<Result<WebSocket>> {
-    const auth = await this.checkCredentials(undefined, { validate: false });
+    const generation = this.generation;
+    const auth = await this.checkCredentials(undefined, { validate: false }, options.signal);
+    const changed = this.stale(generation);
+    if (changed) return changed;
     if (!auth.ok) return auth;
     if (!auth.value.valid || !this.state)
       return fail("auth-required", "Authenticate this session first.");
-    const generation = this.generation;
     const state = structuredClone(this.state),
       adapter = this.getAdapter(state.provider)!;
     if (!adapter.openResponsesSocket)
@@ -613,14 +677,16 @@ export class ProviderSession {
         "unsupported",
         "Managed WebSockets require the package's native transport; custom fetch owns HTTP requests.",
       );
+    const generation = this.generation;
     const auth = await this.checkCredentials(network);
+    const changed = this.stale(generation);
+    if (changed) return changed;
     if (!auth.ok) {
       return auth;
     }
     if (!auth.value.valid) {
       return fail("auth-required", "Authenticate this session first.");
     }
-    const generation = this.generation;
     const conversation = options.conversationId ?? randomUUID();
     const managed = { ...options } as Record<string, unknown>;
     for (const key of [
@@ -652,7 +718,7 @@ export class ProviderSession {
           400,
         );
       }
-      const auth = await this.checkCredentials(network, { validate: false });
+      const auth = await this.checkCredentials(network, { validate: false }, request.signal);
       const changed = this.stale(generation);
       if (changed) {
         return errorResponse(changed.error, 401);
@@ -788,10 +854,11 @@ export class ProviderSession {
         let response = await adapter.execute(cleaned, state, executionContext);
         if (response.status === 401) {
           attemptFetch.markFailure();
-          const refreshed = await this.checkCredentials(network, {
-            validate: false,
-            forceRefresh: true,
-          });
+          const refreshed = await this.checkCredentials(
+            network,
+            { validate: false, forceRefresh: true },
+            operation.context.signal,
+          );
           if (
             refreshed.ok &&
             refreshed.value.valid &&

@@ -1,4 +1,4 @@
-// Request normalization verified against CLIProxyAPI v8.0.36, MIT; see ../NOTICE.
+// Request normalization verified against CLIProxyAPI v8.0.39, MIT; see ../NOTICE.
 package main
 
 import (

@@ -3,6 +3,15 @@ import { translatedHeaders } from "../../protocols/openai.js";
 import { encodeSSE, parseSSE, streamSSE } from "../../protocols/sse.js";
 
 type Wire = Record<string, any>;
+function validateMessageStart(message: Wire | undefined): asserts message is Wire {
+  if (
+    typeof message?.id !== "string" ||
+    !message.id.trim() ||
+    typeof message?.model !== "string" ||
+    !message.model.trim()
+  )
+    throw new Error("Invalid upstream Anthropic message_start: missing id or model");
+}
 function restore(value: Wire, aliases: Record<string, string>) {
   const block = value.content_block;
   if (block?.type === "tool_use" && aliases[block.name]) block.name = aliases[block.name];
@@ -36,15 +45,26 @@ export async function claudeResponse(
     const cancellation = new AbortController();
     const combined = AbortSignal.any([signal, cancellation.signal]);
     let messageId = "";
+    let started = false;
+    let stopped = false;
     async function* events() {
       for await (const event of parseSSE(response.body!, combined)) {
         if (event.data === "[DONE]") {
           throw new Error("Upstream Anthropic stream ended before completion");
         }
         const value = restore(JSON.parse(event.data), aliases);
-        if (value.type === "message_start") messageId = value.message?.id ?? "";
-        if (value.type === "message_stop")
+        if (value.type === "message_start") {
+          const message = value.message;
+          validateMessageStart(message);
+          messageId = message.id;
+          started = true;
+        }
+        if (value.type === "message_delta" && typeof value.delta?.stop_reason === "string")
+          stopped = Boolean(value.delta.stop_reason.trim());
+        if (value.type === "message_stop") {
+          if (!started || !stopped) throw new Error("Invalid upstream Anthropic completion");
           prepared.complete?.(messageId, response.headers.get("request-id") ?? "");
+        }
         yield encodeSSE(event.event === "message" ? undefined : event.event, value);
         if (value.type === "message_stop" || value.type === "error") return;
       }
@@ -61,6 +81,7 @@ export async function claudeResponse(
     if (value.type === "error")
       return Response.json(value, { status: 502, headers: translatedHeaders(response) });
     if (value.type === "message_start") {
+      validateMessageStart(value.message);
       message = { ...value.message, content: [] };
       continue;
     }
@@ -88,7 +109,7 @@ export async function claudeResponse(
       message.usage = { ...message.usage, ...value.usage };
     }
     if (value.type === "message_stop") {
-      if (!message || !message.stop_reason)
+      if (!message || typeof message.stop_reason !== "string" || !message.stop_reason.trim())
         throw new Error("Invalid upstream Anthropic completion");
       for (const [index, args] of argumentsByIndex) blocks.get(index)!.input = JSON.parse(args);
       message.content = [...blocks.entries()].sort(([a], [b]) => a - b).map(([, block]) => block);

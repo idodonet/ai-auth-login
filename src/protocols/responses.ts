@@ -148,14 +148,15 @@ export function responsesToChat(body: JSONBody): JSONBody {
       if (!Array.isArray(carrier.reasoning_blocks))
         throw new Error("Invalid reasoning continuation");
       const last = messages.at(-1);
-      if (last?.role === "assistant")
-        (last.reasoning_blocks ??= []).push(...carrier.reasoning_blocks);
-      else
-        messages.push({
-          role: "assistant",
-          content: null,
-          reasoning_blocks: carrier.reasoning_blocks,
-        });
+      const target = last?.role === "assistant" ? last : { role: "assistant", content: null };
+      if (carrier.reasoning_blocks.length)
+        (target.reasoning_blocks ??= []).push(...carrier.reasoning_blocks);
+      if (carrier.gemini_text_parts !== undefined) {
+        if (!Array.isArray(carrier.gemini_text_parts))
+          throw new Error("Invalid Gemini signed text continuation");
+        (target.gemini_text_parts ??= []).push(...carrier.gemini_text_parts);
+      }
+      if (target !== last) messages.push(target);
     } else if (item.type === "compaction") {
       const capsule = unseal(compactionPrefix, item.encrypted_content);
       if (typeof capsule.summary !== "string" || !capsule.summary.trim())
@@ -256,13 +257,17 @@ export function chatToResponses(body: JSONBody): JSONBody {
       "reasoning_content",
       "reasoning_blocks",
       "reasoning_signature",
+      "gemini_text_parts",
     ]);
     if (message.reasoning_items) input.push(...message.reasoning_items);
-    else if (message.reasoning_blocks?.length)
+    else if (message.reasoning_blocks?.length || message.gemini_text_parts?.length)
       input.push({
         type: "reasoning",
         summary: [],
-        encrypted_content: seal(reasoningPrefix, { reasoning_blocks: message.reasoning_blocks }),
+        encrypted_content: seal(reasoningPrefix, {
+          reasoning_blocks: message.reasoning_blocks ?? [],
+          ...(message.gemini_text_parts ? { gemini_text_parts: message.gemini_text_parts } : {}),
+        }),
       });
     if (message.role === "tool") {
       input.push({
@@ -392,7 +397,11 @@ export function chatCompletionToResponse(chat: JSONBody, request: JSONBody): JSO
   }
   const message = choice.message,
     output: JSONBody[] = [];
-  if (message.reasoning_content || message.reasoning_blocks?.length) {
+  if (
+    message.reasoning_content ||
+    message.reasoning_blocks?.length ||
+    message.gemini_text_parts?.length
+  ) {
     output.push({
       id: `rs_${chat.id}`,
       type: "reasoning",
@@ -400,10 +409,13 @@ export function chatCompletionToResponse(chat: JSONBody, request: JSONBody): JSO
       summary: message.reasoning_content
         ? [{ type: "summary_text", text: message.reasoning_content }]
         : [],
-      ...(message.reasoning_blocks?.length
+      ...(message.reasoning_blocks?.length || message.gemini_text_parts?.length
         ? {
             encrypted_content: seal(reasoningPrefix, {
-              reasoning_blocks: message.reasoning_blocks,
+              reasoning_blocks: message.reasoning_blocks ?? [],
+              ...(message.gemini_text_parts
+                ? { gemini_text_parts: message.gemini_text_parts }
+                : {}),
             }),
           }
         : {}),
@@ -552,6 +564,7 @@ async function* chatStreamToResponses(
   const output: JSONBody[] = [],
     calls = new Map<number, number>();
   const toolIndexes = new ToolCallIndexes();
+  const geminiTextParts: JSONBody[] = [];
   let messageIndex: number | undefined, reasoningIndex: number | undefined;
   let finish = "stop";
   const emit = (type: string, data: JSONBody) =>
@@ -589,6 +602,12 @@ async function* chatStreamToResponses(
         terminal = true;
       }
       const delta = choice.delta ?? {};
+      for (const part of delta.gemini_text_parts ?? []) {
+        const last = geminiTextParts.at(-1);
+        if (last && !last.thoughtSignature)
+          Object.assign(last, part, { text: last.text + part.text });
+        else geminiTextParts.push({ ...part });
+      }
       if (delta.content || delta.refusal) {
         if (messageIndex === undefined) {
           messageIndex = output.length;
@@ -689,7 +708,11 @@ async function* chatStreamToResponses(
           });
         }
       }
-      if (delta.reasoning_content || delta.reasoning_blocks?.length) {
+      if (
+        delta.reasoning_content ||
+        delta.reasoning_blocks?.length ||
+        geminiTextParts.some((part) => part.thoughtSignature)
+      ) {
         if (reasoningIndex === undefined) {
           reasoningIndex = output.length;
           const item = {
@@ -722,10 +745,14 @@ async function* chatStreamToResponses(
               Object.assign(last, block, { text });
             } else blocks.push({ ...block });
           }
-          item.encrypted_content = seal(reasoningPrefix, {
-            reasoning_blocks: item.reasoning_blocks,
-          });
         }
+        if (item.reasoning_blocks?.length || geminiTextParts.some((part) => part.thoughtSignature))
+          item.encrypted_content = seal(reasoningPrefix, {
+            reasoning_blocks: item.reasoning_blocks ?? [],
+            ...(geminiTextParts.some((part) => part.thoughtSignature)
+              ? { gemini_text_parts: geminiTextParts }
+              : {}),
+          });
         if (delta.reasoning_content) {
           item.summary[0].text += delta.reasoning_content ?? "";
           yield emit("response.reasoning_summary_text.delta", {

@@ -87,6 +87,22 @@ test("AI Studio relay rejects unknown browser origins and wrong credentials", as
   }
 });
 
+test("AI Studio rejects non-object frames after browser authentication", async () => {
+  for (const frame of ["null", "[]", '"text"']) {
+    const adapter = createProvider();
+    try {
+      assert.ok((await adapter.connect({ kind: "relay" }, context)).ok);
+      const connection = adapter.getConnection!()!;
+      const browser = await connectBrowser(connection.url, connection.token);
+      const closed = new Promise<number>((resolve) => browser.once("close", resolve));
+      browser.send(frame);
+      assert.equal(await closed, 1008);
+    } finally {
+      await adapter.close!();
+    }
+  }
+});
+
 test("AI Studio browser companion sends only fixed Google routes with browser credentials", async () => {
   const { connectAIStudioBrowser } = await import("../../src/providers/aistudio/browser-client.js");
   let socket: FakeSocket;
@@ -135,6 +151,8 @@ test("AI Studio browser companion sends only fixed Google routes with browser cr
   );
   socket!.onopen!();
   assert.equal(socket!.sent[0].payload.token, "secret");
+  for (const data of ["null", "[]", '"text"']) await socket!.onmessage!({ data });
+  assert.equal(calls, 0);
   await socket!.onmessage!({
     data: JSON.stringify({
       id: "one",
@@ -252,10 +270,55 @@ test("AI Studio maps Gemini response to OpenAI chat and aborts active browser wo
     const models = adapter.listModels(connected.value, { ...context, signal: abort.signal });
     await sent;
     abort.abort();
-    assert.equal((await models).ok, false);
+    const cancelledResult = await models;
+    assert.ok(!cancelledResult.ok);
+    assert.equal(cancelledResult.error.code, "cancelled");
+    assert.equal(cancelledResult.error.retryable, false);
     await cancellation;
   } finally {
     await adapter.close!();
+  }
+});
+
+test("AI Studio rejects malformed response headers and bodies without leaving requests pending", async () => {
+  for (const message of [
+    { type: "http_response", payload: { status: 200, body: 123 } },
+    { type: "http_response", payload: { status: 200, body: "{}", headers: { "bad header": "x" } } },
+    { type: "stream_start", payload: { status: 204, headers: {} } },
+  ]) {
+    const adapter = createProvider();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const connected = await adapter.connect({ kind: "relay" }, context);
+      assert.ok(connected.ok);
+      const connection = adapter.getConnection!()!;
+      const browser = await connectBrowser(connection.url, connection.token);
+      let cancelled!: () => void;
+      const cancellation = new Promise<void>((resolve) => {
+        cancelled = resolve;
+      });
+      browser.on("message", (raw) => {
+        const request = JSON.parse(raw.toString());
+        if (request.type === "http_request")
+          browser.send(JSON.stringify({ id: request.id, ...message }));
+        if (request.type === "cancel") cancelled();
+      });
+      const result = await Promise.race([
+        adapter.listModels(connected.value, context),
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(
+            () => reject(new Error("Malformed relay response left discovery pending")),
+            1000,
+          );
+        }),
+      ]);
+      assert.ok(!result.ok);
+      assert.equal(result.error.code, "network-error");
+      await cancellation;
+    } finally {
+      clearTimeout(timer);
+      await adapter.close!();
+    }
   }
 });
 

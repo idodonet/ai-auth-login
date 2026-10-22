@@ -6,8 +6,8 @@ import { createPKCE, createOAuthSession } from "../../auth/oauth.js";
 import { createDeviceSession } from "../../auth/device.js";
 import { executeChat, normalizeResponsesResponse } from "../../protocols/responses.js";
 import type { ProviderAdapter, CredentialState, ProviderContext, JsonValue } from "../contract.js";
-import type { Result, QuotaWindow, Model } from "../../types.js";
-import { number, timestamp, window } from "../quota.js";
+import type { Result, QuotaWindow, QuotaBalance, Model } from "../../types.js";
+import { number, timestamp, window, record, percent, quota, quotaJSON } from "../quota.js";
 import { ok, fail } from "../../result.js";
 import { protocolError } from "../../protocols/openai.js";
 
@@ -360,49 +360,109 @@ export const codex: ProviderAdapter = {
     if (state.credentials.apiKey) {
       return ok({ supported: false, checkedAt: new Date().toISOString(), windows: [] });
     }
-    const result = await read("https://chatgpt.com/backend-api/wham/usage", state, context);
-    if (!result.ok) {
-      return result;
-    }
+    const result = await quotaJSON(context, "https://chatgpt.com/backend-api/wham/usage", {
+      headers: headers(state),
+    });
+    if (!result.ok) return result;
     const windows: QuotaWindow[] = [];
-    const add = (rate: any, model: string | null = null) => {
-      for (const name of ["primary_window", "secondary_window"]) {
-        const w = rate?.[name];
-        if (!w || typeof w !== "object") {
-          continue;
+    const now = Date.now();
+    const add = (value: unknown, scope: string, idPrefix: string) => {
+      const rate = record(value);
+      const asWindow = (candidate: unknown): Record<string, unknown> | undefined =>
+        candidate !== null && typeof candidate === "object" && !Array.isArray(candidate)
+          ? record(candidate)
+          : undefined;
+      const primary = asWindow(rate.primary_window ?? rate.primaryWindow);
+      const secondary = asWindow(rate.secondary_window ?? rate.secondaryWindow);
+      const candidates = [primary, secondary].filter((candidate) => candidate !== undefined);
+      const duration = (candidate: Record<string, unknown>) =>
+        number(candidate.limit_window_seconds ?? candidate.limitWindowSeconds);
+      const monthly = (candidate: Record<string, unknown>) => {
+        const seconds = duration(candidate);
+        return seconds !== null && seconds >= 28 * 86400 && seconds <= 31 * 86400;
+      };
+      // Classify by the reported duration before falling back to legacy ordering.
+      let fiveHour = candidates.find((candidate) => duration(candidate) === 18000);
+      let longWindow = candidates.find(
+        (candidate) => duration(candidate) === 604800 || monthly(candidate),
+      );
+      if (!fiveHour && primary !== longWindow) fiveHour = primary;
+      if (!longWindow && secondary !== fiveHour) longWindow = secondary;
+      for (const [candidate, fallbackName] of [
+        [fiveHour, "5-hour"],
+        [longWindow, "weekly"],
+      ] as const) {
+        if (!candidate) continue;
+        const seconds = duration(candidate);
+        let resetsAt: string | null = null;
+        for (const raw of [candidate.reset_at, candidate.resetAt]) {
+          const numeric = number(raw);
+          resetsAt =
+            numeric !== null
+              ? numeric > 0
+                ? timestamp(numeric < 1e11 ? numeric : numeric / 1000)
+                : null
+              : timestamp(raw);
+          if (resetsAt) break;
         }
-        const duration = typeof w.limit_window_seconds === "number" ? w.limit_window_seconds : null;
-        const reset =
-          typeof w.reset_at === "number"
-            ? w.reset_at * 1000
-            : typeof w.reset_after_seconds === "number"
-              ? Date.now() + w.reset_after_seconds * 1000
-              : null;
-        windows.push({
-          name: duration === 604800 ? "weekly" : duration === 18000 ? "5-hour" : name,
-          model,
-          durationSeconds: duration,
-          remainingPercent:
-            typeof w.used_percent === "number"
-              ? Math.max(0, Math.min(100, 100 - w.used_percent))
-              : null,
-          remaining: null,
-          limit: null,
-          unit: null,
-          resetsAt: reset === null ? null : timestamp(reset / 1000),
-        });
+        const resetAfter = number(candidate.reset_after_seconds ?? candidate.resetAfterSeconds);
+        if (!resetsAt && resetAfter !== null && resetAfter > 0)
+          resetsAt = timestamp(now / 1000 + resetAfter);
+        const used = number(candidate.used_percent ?? candidate.usedPercent);
+        const exhausted =
+          (rate.limit_reached ?? rate.limitReached) === true || rate.allowed === false;
+        const name = monthly(candidate) ? "monthly" : fallbackName;
+        windows.push(
+          window(name, {
+            id: `${idPrefix}-${name}`,
+            scope,
+            durationSeconds: seconds !== null && seconds > 0 ? seconds : null,
+            remainingPercent:
+              used !== null ? percent(100 - used) : exhausted && resetsAt ? 0 : null,
+            resetsAt,
+          }),
+        );
       }
     };
-    add(result.value.rate_limit);
-    add(result.value.code_review_rate_limit, "code-review");
-    if (Array.isArray(result.value.additional_rate_limits)) {
-      for (const limit of result.value.additional_rate_limits) {
-        add(limit.rate_limit, str(limit.limit_name));
-      }
+    add(result.value.rate_limit ?? result.value.rateLimit, "codex", "codex");
+    add(
+      result.value.code_review_rate_limit ?? result.value.codeReviewRateLimit,
+      "code-review",
+      "code-review",
+    );
+    const additional = result.value.additional_rate_limits ?? result.value.additionalRateLimits;
+    if (Array.isArray(additional)) {
+      additional.forEach((value, index) => {
+        const limit = record(value);
+        const scope =
+          str(limit.limit_name ?? limit.limitName)?.trim() ||
+          str(limit.metered_feature ?? limit.meteredFeature)?.trim() ||
+          `additional-${index + 1}`;
+        add(limit.rate_limit ?? limit.rateLimit, scope, `additional-${index}`);
+      });
     }
-    const balance = number(result.value.credits?.balance);
-    if (balance !== null) windows.push(window("credits", { remaining: balance, unit: "credits" }));
-    return ok({ supported: true, checkedAt: new Date().toISOString(), windows });
+    const credits = record(result.value.credits);
+    const rawBalance =
+      typeof credits.balance === "number" || typeof credits.balance === "string"
+        ? String(credits.balance).trim()
+        : "";
+    const balance = /^\d+(?:\.\d+)?$/.test(rawBalance) ? number(rawBalance) : null;
+    const balances: QuotaBalance[] =
+      balance !== null || credits.unlimited === true
+        ? [
+            {
+              id: "credits",
+              name: "credits",
+              remaining: balance,
+              remainingPercent: null,
+              limit: null,
+              unit: "credits",
+              resetsAt: null,
+              unlimited: credits.unlimited === true,
+            },
+          ]
+        : [];
+    return quota(windows, true, { balances });
   },
   async listModels(state, context) {
     const url = endpoint(state);

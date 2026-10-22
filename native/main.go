@@ -1,4 +1,4 @@
-// Reuses CLIProxyAPI v8.0.36 (20c9095), MIT licensed; see ../NOTICE.
+// Reuses CLIProxyAPI v8.0.39 (ceb045a), MIT licensed; see ../NOTICE.
 package main
 
 import (
@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"compress/flate"
 	"compress/gzip"
+	"compress/lzw"
 	"compress/zlib"
 	"context"
 	stdtls "crypto/tls"
@@ -656,8 +657,13 @@ func rawRequest(c command, input io.ReadCloser) error {
 	defer res.Body.Close()
 	decoded := io.Reader(res.Body)
 	var closers []io.Closer
+	defer func() {
+		for i := len(closers) - 1; i >= 0; i-- {
+			_ = closers[i].Close()
+		}
+	}()
 	if c.Method != "HEAD" && res.StatusCode != 204 && res.StatusCode != 304 {
-		for _, encoding := range reverse(strings.Split(res.Header.Get("Content-Encoding"), ",")) {
+		for _, encoding := range reverse(strings.Split(strings.Join(res.Header.Values("Content-Encoding"), ","), ",")) {
 			switch strings.ToLower(strings.TrimSpace(encoding)) {
 			case "", "identity":
 				continue
@@ -685,6 +691,10 @@ func rawRequest(c command, input io.ReadCloser) error {
 				closers = append(closers, d)
 			case "br":
 				decoded = brotli.NewReader(decoded)
+			case "compress":
+				r := lzw.NewReader(decoded, lzw.MSB, 8)
+				decoded = r
+				closers = append(closers, r)
 			case "zstd":
 				r, e := zstd.NewReader(decoded)
 				if e != nil {
@@ -700,11 +710,6 @@ func rawRequest(c command, input io.ReadCloser) error {
 			res.Header.Del("Content-Length")
 		}
 	}
-	defer func() {
-		for i := len(closers) - 1; i >= 0; i-- {
-			_ = closers[i].Close()
-		}
-	}()
 	return emit(metadata{Status: res.StatusCode, Headers: pairs(res.Header), URL: req.URL.String()}, decoded)
 }
 func reverse(v []string) []string {

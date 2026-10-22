@@ -32,6 +32,7 @@ export function connectAIStudioBrowser(
     let message: any;
     try {
       message = JSON.parse(String(event.data));
+      if (!message || typeof message !== "object" || Array.isArray(message)) return;
     } catch {
       return;
     }

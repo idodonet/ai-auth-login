@@ -7,6 +7,8 @@ import type { ReplayOptions } from "./types.js";
 import { encodeSSE, parseSSE, streamSSE } from "./protocols/sse.js";
 import { translatedHeaders } from "./protocols/openai.js";
 import { ToolCallIndexes } from "./protocols/tool-call-index.js";
+import { wasStreamRecovered } from "./stream-recovery.js";
+import { withoutRecoveredTextSignatures } from "./protocols/responses-recovery.js";
 
 type Wire = Record<string, any>;
 type Kind = "chat" | "responses" | "messages" | "gemini" | "interactions";
@@ -24,6 +26,7 @@ const hiddenKeys = new Set([
   "thought_signature",
   "thoughtSignature",
   "encrypted_content",
+  "gemini_text_parts",
 ]);
 const hidden = (v: any) =>
   v &&
@@ -282,12 +285,15 @@ export class ConversationReplay {
       conversation,
       kind,
     ]);
+    // CLIProxyAPI's Antigravity OpenAI-chat ledger binds historical signatures
+    // to system instructions and history, not the current turn's tool menu.
+    const historicalTools = state.provider !== "antigravity" || kind !== "chat";
     const settings = canonical({
       instructions: body.instructions,
       system: body.system,
       systemInstruction: body.systemInstruction,
-      tools: body.tools,
-      toolConfig: body.toolConfig,
+      tools: historicalTools ? body.tools : undefined,
+      toolConfig: historicalTools ? body.toolConfig : undefined,
       thinking: body.thinking,
       reasoning: body.reasoning,
       reasoning_effort: body.reasoning_effort,
@@ -323,7 +329,8 @@ export class ConversationReplay {
     // Never select hidden state merely because two tool names or argument lists match.
     const prefixDigest = digest();
     let restored: any[] = [];
-    for (const turn of input) {
+    for (let index = 0; index < input.length; index++) {
+      const turn = input[index];
       restored.push(turn);
       const value = visible(turn);
       if (value !== undefined) prefixDigest.update(JSON.stringify(value) + "\n");
@@ -335,6 +342,10 @@ export class ConversationReplay {
         )
       )
         continue;
+      // A Responses reasoning item may follow the visible message. Include
+      // already supplied adjacent hidden state before restoring a cached prefix,
+      // otherwise restore would insert it and the next loop would append it again.
+      while (index + 1 < input.length && hidden(input[index + 1])) restored.push(input[++index]);
       const key = prefixDigest.copy().digest("hex");
       const cached = await this.get(key);
       if (cached && historyKey(cached.history) === key) {
@@ -375,7 +386,12 @@ export class ConversationReplay {
                 for (const row of Array.isArray(value) ? value : [value]) accumulator.observe(row);
               }
               if (accumulator.complete && !saved) {
-                await save(accumulator.output, accumulator.id);
+                await save(
+                  wasStreamRecovered(response)
+                    ? accumulator.output.map(withoutRecoveredTextSignatures)
+                    : accumulator.output,
+                  accumulator.id,
+                );
                 saved = true;
               }
               yield encodeSSE(event.event === "message" ? undefined : event.event, event.data);
@@ -519,8 +535,27 @@ class ReplayAccumulator {
       this.id = v.id;
       for (const key of ["content", "reasoning_content", "reasoning_signature"])
         if (typeof d[key] === "string") this.message[key] = (this.message[key] ?? "") + d[key];
-      if (d.reasoning_blocks) (this.message.reasoning_blocks ??= []).push(...d.reasoning_blocks);
+      for (const block of d.reasoning_blocks ?? []) {
+        const blocks = (this.message.reasoning_blocks ??= []);
+        const prior = blocks.at(-1);
+        if (
+          block.thought === true &&
+          typeof block.text === "string" &&
+          prior?.thought === true &&
+          typeof prior.text === "string" &&
+          !prior.thoughtSignature
+        )
+          Object.assign(prior, block, { text: prior.text + block.text });
+        else blocks.push({ ...block });
+      }
       if (d.reasoning_items) (this.message.reasoning_items ??= []).push(...d.reasoning_items);
+      for (const part of d.gemini_text_parts ?? []) {
+        const parts = (this.message.gemini_text_parts ??= []);
+        const prior = parts.at(-1);
+        if (prior && !prior.thoughtSignature)
+          Object.assign(prior, part, { text: prior.text + part.text });
+        else parts.push({ ...part });
+      }
       if (d.function_call) {
         const prior = (this.message.function_call ??= { name: "", arguments: "" });
         prior.name += d.function_call.name ?? "";
@@ -540,6 +575,8 @@ class ReplayAccumulator {
         this.calls.set(index, prior);
       }
       if (["stop", "tool_calls", "function_call"].includes(choice.finish_reason)) {
+        if (!this.message.gemini_text_parts?.some((part: Wire) => part.thoughtSignature))
+          delete this.message.gemini_text_parts;
         if (this.calls.size)
           this.message.tool_calls = [...this.calls].sort(([a], [b]) => a - b).map(([, b]) => b);
         if (!this.validMessage(this.message)) return;

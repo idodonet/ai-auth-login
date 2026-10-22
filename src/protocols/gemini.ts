@@ -134,6 +134,56 @@ function nativeBody(body: Wire, preserveToolIDs = false): Wire {
         }
       }
     }
+    if (message.gemini_text_parts !== undefined) {
+      const textParts = message.gemini_text_parts;
+      if (
+        message.role !== "assistant" ||
+        !Array.isArray(textParts) ||
+        !textParts.every(
+          (part: Wire) =>
+            part &&
+            typeof part.text === "string" &&
+            Object.keys(part).every((key) => key === "text" || key === "thoughtSignature") &&
+            (part.thoughtSignature === undefined || typeof part.thoughtSignature === "string"),
+        ) ||
+        textParts.map((part: Wire) => part.text).join("") !==
+          parts
+            .filter((part) => typeof part.text === "string")
+            .map((part) => part.text)
+            .join("")
+      ) {
+        throw new Error("Invalid Gemini signed text continuation");
+      }
+      // A visible text signature belongs to its text segment, not a thought block.
+      // Keep media in place: a signed segment must not be moved across a media part.
+      const restored: Wire[] = [];
+      let textIndex = 0;
+      for (let index = 0; index < parts.length; index++) {
+        const part = parts[index];
+        if (typeof part.text !== "string") {
+          restored.push(part);
+          continue;
+        }
+        let run = part.text;
+        while (typeof parts[index + 1]?.text === "string") run += parts[++index].text;
+        let copied = "";
+        while (
+          textIndex < textParts.length &&
+          (copied.length < run.length || textParts[textIndex].text === "")
+        ) {
+          const segment = textParts[textIndex++];
+          copied += segment.text;
+          if (!run.startsWith(copied))
+            throw new Error("Gemini signed text crosses a media boundary");
+          restored.push({ ...segment });
+        }
+        if (copied !== run) throw new Error("Invalid Gemini signed text continuation");
+      }
+      if (!parts.length) restored.push(...textParts.map((part: Wire) => ({ ...part })));
+      else if (textIndex !== textParts.length)
+        throw new Error("Invalid Gemini signed text continuation");
+      parts.splice(0, parts.length, ...restored);
+    }
     for (const call of message.tool_calls ?? []) {
       callNames.set(call.id, call.function.name);
       parts.push({
@@ -329,24 +379,148 @@ function nativeStream(
   }
   return streamResponse(events(), response, () => cancellation.abort());
 }
-function message(parts: Wire[]): Wire {
-  const text = parts
-    .filter((p) => p.text !== undefined && !p.thought)
-    .map((p) => p.text)
-    .join("");
-  const reasoningBlocks = parts.filter((p) => p.thought);
-  const reasoning = parts
-    .filter((p) => p.thought)
-    .map((p) => p.text ?? "")
-    .join("");
-  const calls = parts
-    .filter((p) => p.functionCall)
-    .map((p) => ({
-      id: p.functionCall.id ?? "call_" + crypto.randomUUID(),
-      type: "function",
-      function: { name: p.functionCall.name, arguments: JSON.stringify(p.functionCall.args ?? {}) },
-      ...(p.thoughtSignature ? { thought_signature: p.thoughtSignature } : {}),
-    }));
+interface GeminiMessageState {
+  lastKind?: "text" | "thought" | "tool" | "other";
+  lastCall?: Wire;
+  signatureClosed?: boolean;
+  segmentHasText?: boolean;
+  seenSignatures?: Set<string>;
+  pendingSignature?: { signature: string; kind?: "text" | "thought" };
+  nextToolIndex: number;
+}
+function message(
+  parts: Wire[],
+  streaming = false,
+  state: GeminiMessageState = { nextToolIndex: 0 },
+  terminal = !streaming,
+): Wire {
+  const reasoningBlocks: Wire[] = [],
+    textParts: Wire[] = [],
+    calls: Wire[] = [];
+  const seen = (state.seenSignatures ??= new Set<string>());
+  const flushPrefix = () => {
+    const pending = state.pendingSignature;
+    if (!pending || !state.segmentHasText || pending.kind !== state.lastKind) return;
+    const segments = pending.kind === "thought" ? reasoningBlocks : textParts;
+    const last = segments.at(-1);
+    if (last && !last.thoughtSignature) last.thoughtSignature = pending.signature;
+    else
+      segments.push({
+        text: "",
+        ...(pending.kind === "thought" ? { thought: true } : {}),
+        thoughtSignature: pending.signature,
+      });
+    seen.add(pending.signature);
+    state.pendingSignature = undefined;
+    state.signatureClosed = true;
+  };
+  for (const source of parts) {
+    const part = { ...source };
+    const semanticKind = part.functionCall
+      ? "tool"
+      : part.text
+        ? part.thought
+          ? "thought"
+          : "text"
+        : undefined;
+    if (semanticKind) {
+      const pending = state.pendingSignature;
+      if (pending) {
+        if (state.lastKind !== semanticKind || part.thoughtSignature) flushPrefix();
+        if (pending.kind && pending.kind !== semanticKind) state.pendingSignature = undefined;
+        if (state.pendingSignature && (!pending.kind || pending.kind === semanticKind)) {
+          if (semanticKind === "tool") {
+            part.thoughtSignature ??= pending.signature;
+            state.pendingSignature = undefined;
+          } else if (part.thoughtSignature) state.pendingSignature = undefined;
+          else pending.kind = semanticKind;
+        }
+      }
+    }
+    if (part.functionCall) {
+      const call = {
+        ...(streaming ? { index: state.nextToolIndex++ } : {}),
+        id: part.functionCall.id ?? "call_" + crypto.randomUUID(),
+        type: "function",
+        function: {
+          name: part.functionCall.name,
+          arguments: JSON.stringify(part.functionCall.args ?? {}),
+        },
+        ...(part.thoughtSignature ? { thought_signature: part.thoughtSignature } : {}),
+      };
+      calls.push(call);
+      state.lastKind = "tool";
+      state.lastCall = call;
+      state.segmentHasText = false;
+      if (part.thoughtSignature) seen.add(part.thoughtSignature);
+      continue;
+    }
+    const signatureOnly =
+      typeof part.thoughtSignature === "string" &&
+      !part.text &&
+      !part.inlineData &&
+      !part.fileData &&
+      !part.functionResponse;
+    if (signatureOnly) {
+      if (seen.has(part.thoughtSignature)) continue;
+      const kind = part.thought ? "thought" : state.lastKind;
+      // A detached signature closes the preceding segment. It does not open a
+      // new tool call or turn visible answer text into a thought.
+      if (kind === "tool" && state.lastCall) {
+        if (state.lastCall.thought_signature) continue;
+        state.lastCall.thought_signature = part.thoughtSignature;
+        seen.add(part.thoughtSignature);
+        if (streaming)
+          calls.push({ index: state.lastCall.index, thought_signature: part.thoughtSignature });
+        continue;
+      }
+      if (kind === "thought" || kind === "text") {
+        if (kind === state.lastKind && state.signatureClosed) continue;
+        if (kind !== state.lastKind || !state.segmentHasText) {
+          state.pendingSignature = { signature: part.thoughtSignature, kind };
+          continue;
+        }
+        seen.add(part.thoughtSignature);
+        state.signatureClosed = true;
+        const segments = kind === "thought" ? reasoningBlocks : textParts;
+        const last = segments.at(-1);
+        if (last && !last.thoughtSignature) {
+          last.thoughtSignature = part.thoughtSignature;
+          continue;
+        }
+        part.text = "";
+        if (kind === "thought") part.thought = true;
+      } else {
+        state.pendingSignature = { signature: part.thoughtSignature };
+        continue;
+      }
+    }
+    if (typeof part.text === "string") {
+      if (part.text) {
+        state.lastKind = part.thought ? "thought" : "text";
+        state.signatureClosed = !!part.thoughtSignature;
+        state.segmentHasText = true;
+        if (part.thoughtSignature) seen.add(part.thoughtSignature);
+      }
+      if (part.thought) reasoningBlocks.push(part);
+      else
+        textParts.push({
+          text: part.text,
+          ...(typeof part.thoughtSignature === "string"
+            ? { thoughtSignature: part.thoughtSignature }
+            : {}),
+        });
+    } else if (part.inlineData || part.fileData || part.functionResponse) {
+      flushPrefix();
+      state.pendingSignature = undefined;
+      state.segmentHasText = false;
+      state.signatureClosed = false;
+      state.lastKind = "other";
+    }
+  }
+  if (terminal) flushPrefix();
+  const text = textParts.map((part) => part.text).join("");
+  const reasoning = reasoningBlocks.map((part) => part.text ?? "").join("");
   const images = parts
     .filter((p) => p.inlineData)
     .map((p) => ({
@@ -356,6 +530,9 @@ function message(parts: Wire[]): Wire {
   return {
     role: "assistant",
     content: text || null,
+    ...((streaming && textParts.length) || textParts.some((p) => p.thoughtSignature)
+      ? { gemini_text_parts: textParts }
+      : {}),
     ...(reasoning ? { reasoning_content: reasoning } : {}),
     ...(reasoningBlocks.length
       ? {
@@ -368,6 +545,12 @@ function message(parts: Wire[]): Wire {
     ...(calls.length ? { tool_calls: calls } : {}),
     ...(images.length ? { images } : {}),
   };
+}
+function hasReplayCarriers(body: Wire): boolean {
+  return body.messages?.some(
+    (message: Wire) =>
+      message.reasoning_blocks || message.reasoning_signature || message.gemini_text_parts,
+  );
 }
 async function convert(
   body: Wire,
@@ -385,9 +568,7 @@ async function convert(
   const cancellation = new AbortController();
   signal = AbortSignal.any([signal, cancellation.signal]);
   // These public replay carriers are SDK extensions to the pinned Chat format.
-  const replayCarriers = body.messages?.some(
-    (message: Wire) => message.reasoning_blocks || message.reasoning_signature,
-  );
+  const replayCarriers = hasReplayCarriers(body);
   const response =
     sendChat && !replayCarriers && !String(body.model).startsWith("imagen-")
       ? await sendChat(body, signal)
@@ -475,7 +656,7 @@ async function convert(
   }
   async function* events(): AsyncGenerator<Uint8Array> {
     let id = "chatcmpl-" + crypto.randomUUID();
-    let toolIndex = 0;
+    const candidateStates = new Map<number, GeminiMessageState>();
     const hasTools = new Set<number>();
     const announced = new Set<number>();
     const finished = new Set<number>();
@@ -508,7 +689,14 @@ async function convert(
             delta.role = "assistant";
             announced.add(index);
           }
-          const msg = message(candidate.content?.parts ?? []);
+          const state = candidateStates.get(index) ?? { nextToolIndex: 0 };
+          candidateStates.set(index, state);
+          const msg = message(
+            candidate.content?.parts ?? [],
+            true,
+            state,
+            !!candidate.finishReason,
+          );
           if (msg.content !== null) {
             delta.content = msg.content;
           }
@@ -521,15 +709,15 @@ async function convert(
           if (msg.reasoning_blocks) {
             delta.reasoning_blocks = msg.reasoning_blocks;
           }
+          if (msg.gemini_text_parts) {
+            delta.gemini_text_parts = msg.gemini_text_parts;
+          }
           if (msg.images) {
             delta.images = msg.images;
           }
           if (msg.tool_calls) {
             hasTools.add(index);
-            delta.tool_calls = msg.tool_calls.map((call: Wire) => ({
-              index: toolIndex++,
-              ...call,
-            }));
+            delta.tool_calls = msg.tool_calls;
           }
           choices.push({
             index,
@@ -619,9 +807,10 @@ export async function executeGemini(
     }
     delete translated.stream;
     delete translated.generationConfig;
-    const response = sendChat
-      ? await sendChat(body, request.signal, "count")
-      : await sendNative(translated, request.signal, "count");
+    const response =
+      sendChat && !hasReplayCarriers(body)
+        ? await sendChat(body, request.signal, "count")
+        : await sendNative(translated, request.signal, "count");
     if (!response.ok) return response;
     try {
       const value = (await response.json()) as Wire;
@@ -705,6 +894,7 @@ function interactionsBody(body: Wire): Wire {
     if (
       msg.reasoning_blocks ||
       msg.reasoning_signature ||
+      msg.gemini_text_parts ||
       msg.tool_calls?.some((call: Wire) => call.thought_signature)
     ) {
       throw new Error("Interactions cannot replay GenerateContent native signatures");

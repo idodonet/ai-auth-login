@@ -60,6 +60,8 @@ export interface ProviderError {
   code: ErrorCode;
   message: string;
   retryable: boolean;
+  /** HTTP status when an upstream HTTP request failed. */
+  status?: number;
 }
 export type Result<T> = { ok: true; value: T } | { ok: false; error: ProviderError };
 export type AuthStatus =
@@ -95,6 +97,11 @@ export interface Account {
   lastAuthenticatedAt: string | null;
 }
 export interface QuotaWindow {
+  id?: string;
+  group?: { id: string; name: string; description?: string };
+  description?: string;
+  /** Shared feature/limit scope; not necessarily a model identifier. */
+  scope?: string;
   name: string;
   model: string | null;
   durationSeconds: number | null;
@@ -104,10 +111,28 @@ export interface QuotaWindow {
   unit: "requests" | "tokens" | "credits" | "usd-cents" | null;
   resetsAt: string | null;
 }
+/** Financial balances and spending budgets, separate from subscription rate limits. */
+export interface QuotaBalance {
+  id?: string;
+  name: string;
+  remainingPercent: number | null;
+  remaining: number | null;
+  limit: number | null;
+  unit: "credits" | "usd-cents" | "usd";
+  resetsAt: string | null;
+  unlimited?: boolean;
+}
+export interface QuotaUsageBreakdown {
+  name: string;
+  usedPercent: number | null;
+}
 export interface Quota {
   supported: boolean;
   checkedAt: string;
   windows: readonly QuotaWindow[];
+  balances?: readonly QuotaBalance[];
+  usageBreakdown?: readonly QuotaUsageBreakdown[];
+  warnings?: readonly { source: string; message: string }[];
 }
 export interface SessionStats {
   startedAt: string;

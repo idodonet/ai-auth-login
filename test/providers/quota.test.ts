@@ -49,6 +49,11 @@ test("subscription quota adapters return provider data through public sessions w
         );
         if (adapter !== codex) assert.equal(init?.redirect, "error");
         if (adapter === antigravity) {
+          if (url.endsWith(":fetchAvailableModels")) {
+            return Response.json({
+              models: { "gemini-pro": { quotaInfo: { remainingFraction: 0.5 } } },
+            });
+          }
           assert.ok(url.endsWith(":retrieveUserQuotaSummary"));
           assert.deepEqual(JSON.parse(String(init?.body)), { project: "project" });
           return Response.json({
@@ -144,6 +149,7 @@ test("subscription quota adapters return provider data through public sessions w
       assert.ok(!JSON.stringify(result).includes("must-not-leak"));
       assert.equal(adapter.descriptor.quota, true);
       assert.equal(urls.length, adapter === xai ? 2 : 1);
+      if (adapter === antigravity) assert.equal(result.value.windows.length, 2);
     } finally {
       await session.close();
     }
@@ -200,7 +206,7 @@ test("quota distinguishes unsupported credential types from supported but unknow
     assert.ok(result.ok);
     assert.equal(result.value.supported, false);
   }
-  for (const adapter of [claude, meta, kimi, xai]) {
+  for (const adapter of [meta, kimi]) {
     const result = await adapter.getQuota(
       state(adapter),
       context(async () => Response.json({})),

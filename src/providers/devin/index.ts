@@ -467,6 +467,14 @@ export const devin: ProviderAdapter = {
     if (!result.ok) {
       return result;
     }
+    if (
+      result.value.daily === null &&
+      result.value.weekly === null &&
+      result.value.dailyReset === null &&
+      result.value.weeklyReset === null
+    ) {
+      return fail("provider-error", "Devin returned no quota observation.");
+    }
     return ok({
       supported: true,
       checkedAt: new Date().toISOString(),
@@ -744,6 +752,42 @@ async function* frames(response: Response, signal: AbortSignal) {
     reader.releaseLock();
   }
 }
+/** Supply replayed thinking through the carrier consumed by Go's original-request supplementer. */
+function replayThinking(body: Record<string, any>): Record<string, any> {
+  if (!Array.isArray(body.messages)) return body;
+  return {
+    ...body,
+    messages: body.messages.map((message: Record<string, any>) => {
+      if (message.role !== "assistant" || !Array.isArray(message.reasoning_blocks)) return message;
+      const blocks = message.reasoning_blocks.filter((block: any) => block?.type === "thinking");
+      if (!blocks.length) return message;
+      if (
+        blocks.some(
+          (block: any) =>
+            typeof block.thinking !== "string" ||
+            (block.signature !== undefined && typeof block.signature !== "string"),
+        )
+      ) {
+        throw new Error("Invalid Devin reasoning replay block");
+      }
+      if (
+        typeof message.reasoning_content === "string" &&
+        message.reasoning_content !== blocks.map((block: any) => block.thinking).join("")
+      ) {
+        throw new Error("Devin reasoning replay does not match the supplied thinking");
+      }
+      const content =
+        typeof message.content === "string"
+          ? [{ type: "text", text: message.content }]
+          : Array.isArray(message.content)
+            ? message.content
+            : [];
+      // Explicit native thinking content is already authoritative.
+      if (content.some((part: any) => part?.type === "thinking")) return message;
+      return { ...message, content: [...blocks, ...content] };
+    }),
+  };
+}
 async function nativeChat(
   body: Record<string, any>,
   state: CredentialState,
@@ -756,14 +800,23 @@ async function nativeChat(
   }
   let payload: Uint8Array;
   let prepared: Awaited<ReturnType<NonNullable<ProviderContext["prepareDevin"]>>> | undefined;
-  try {
-    payload = chatPayload(body, t);
-  } catch (error) {
-    return protocolError(error instanceof Error ? error.message : "Invalid Devin request");
-  }
   if (context.prepareDevin) {
-    prepared = await context.prepareDevin(body, state, signal);
+    let replayed: Record<string, any>;
+    try {
+      replayed = replayThinking(body);
+    } catch (error) {
+      return protocolError(
+        error instanceof Error ? error.message : "Invalid Devin reasoning replay",
+      );
+    }
+    prepared = await context.prepareDevin(replayed, state, signal);
     payload = prepared.body;
+  } else {
+    try {
+      payload = chatPayload(body, t);
+    } catch (error) {
+      return protocolError(error instanceof Error ? error.message : "Invalid Devin request");
+    }
   }
   const response = await context.fetch(
     prepared?.url ?? "https://server.codeium.com/exa.api_server_pb.ApiServerService/GetChatMessage",
@@ -788,6 +841,20 @@ async function nativeChat(
   const id = `chatcmpl-${randomUUID()}`,
     created = Math.floor(Date.now() / 1000),
     tools = new Map<string, any>();
+  let activeTool: any;
+  const signatureParts: Uint8Array[] = [];
+  let signatureType: string | null = null;
+  const reasoningBlocks = () =>
+    reasoning || signatureParts.length
+      ? [
+          {
+            type: "thinking",
+            thinking: reasoning,
+            ...(signatureParts.length ? { signature: text(concat(...signatureParts)) } : {}),
+            ...(signatureType ? { signature_type: signatureType } : {}),
+          },
+        ]
+      : [];
   let content = "",
     reasoning = "",
     stopReason = 0,
@@ -818,10 +885,16 @@ async function nativeChat(
           yield encodeSSE(undefined, chunk({ reasoning_content: delta }));
         }
       }
-      const delta = str(frame, 3);
-      if (delta) {
-        content += delta;
-        yield encodeSSE(undefined, chunk({ content: delta }));
+      for (const signature of frame.get(10) ?? []) {
+        if (signature instanceof Uint8Array) signatureParts.push(signature);
+      }
+      signatureType = str(frame, 21) ?? signatureType;
+      for (const raw of frame.get(3) ?? []) {
+        if (raw instanceof Uint8Array) {
+          const delta = text(raw);
+          content += delta;
+          yield encodeSSE(undefined, chunk({ content: delta }));
+        }
       }
       for (const raw of frame.get(6) ?? []) {
         if (!(raw instanceof Uint8Array)) {
@@ -829,21 +902,22 @@ async function nativeChat(
         }
         const call = decodeProto(raw),
           callId = str(call, 1);
-        if (!callId) {
-          throw new Error("Devin tool call missing id");
-        }
-        let tool = tools.get(callId);
+        // Devin continuation chunks may omit ID/name and refer to the active call.
+        let tool = callId ? tools.get(callId) : activeTool;
         const first = !tool;
         if (!tool) {
           tool = {
             index: tools.size,
-            id: callId,
+            id: callId ?? "",
             type: "function",
-            function: { name: str(call, 2) ?? "", arguments: "" },
+            function: { name: "", arguments: "" },
           };
-          tools.set(callId, tool);
+          tools.set(callId ?? "", tool);
         }
-        const args = str(call, 3) ?? "";
+        activeTool = tool;
+        const name = !tool.function.name ? str(call, 2) : null;
+        if (name) tool.function.name = name;
+        const args = str(call, 3) || str(call, 4) || "";
         tool.function.arguments += args;
         yield encodeSSE(
           undefined,
@@ -851,8 +925,8 @@ async function nativeChat(
             tool_calls: [
               {
                 index: tool.index,
-                ...(first ? { id: callId, type: "function" } : {}),
-                function: { ...(str(call, 2) ? { name: str(call, 2) } : {}), arguments: args },
+                ...(first ? { ...(callId ? { id: callId } : {}), type: "function" } : {}),
+                function: { ...(name ? { name } : {}), arguments: args },
               },
             ],
           }),
@@ -869,6 +943,10 @@ async function nativeChat(
         usage = { prompt_tokens: input, completion_tokens: output, total_tokens: input + output };
       }
     }
+    // Publish only the completed thinking/signature pair. An interrupted attempt
+    // must not persist a partial signature for a subsequent tool continuation.
+    const blocks = reasoningBlocks();
+    if (blocks.length) yield encodeSSE(undefined, chunk({ reasoning_blocks: blocks }));
     yield encodeSSE(undefined, chunk({}, finishReason()));
     if (body.stream_options?.include_usage && usage) {
       yield encodeSSE(undefined, {
@@ -901,6 +979,7 @@ async function nativeChat(
             role: "assistant",
             content: content || null,
             ...(reasoning ? { reasoning_content: reasoning } : {}),
+            ...(reasoningBlocks().length ? { reasoning_blocks: reasoningBlocks() } : {}),
             ...(tools.size
               ? { tool_calls: [...tools.values()].map(({ index, ...tool }) => tool) }
               : {}),

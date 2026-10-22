@@ -147,3 +147,51 @@ test("Vertex execution translates a consumed SDK request without rereading it", 
   assert.equal(response.status, 200);
   assert.equal((await response.json()).choices[0].message.content, "hi");
 });
+
+test("Vertex native Imagen follows the reference prompt fallback order", async () => {
+  const connected = await vertex.connect({ kind: "api-key", apiKey: "key" }, context);
+  assert.ok(connected.ok);
+  for (const [body, prompt] of [
+    [{ prompt: "direct" }, "direct"],
+    [{ messages: [{ content: "" }, { content: "message" }], prompt: "direct" }, "message"],
+    [
+      {
+        contents: [{ parts: [{ text: "content" }] }],
+        messages: [{ content: "message" }],
+        prompt: "direct",
+      },
+      "content",
+    ],
+  ] as const) {
+    const response = await vertex.execute(
+      new Request("https://internal/v1beta/models/imagen-4.0-generate-001:generateContent", {
+        method: "POST",
+        body: JSON.stringify({
+          ...body,
+          sampleCount: 2,
+          aspectRatio: "16:9",
+          negativePrompt: "blur",
+        }),
+      }),
+      connected.value,
+      {
+        ...context,
+        fetch: async (input, init) => {
+          assert.match(String(input), /\/imagen-4\.0-generate-001:predict$/);
+          assert.deepEqual(JSON.parse(String(init?.body)), {
+            instances: [{ prompt, negativePrompt: "blur" }],
+            parameters: { sampleCount: 2, aspectRatio: "16:9" },
+          });
+          return Response.json({
+            predictions: [{ bytesBase64Encoded: "aW1hZ2U=", mimeType: "image/png" }],
+          });
+        },
+      },
+    );
+    assert.equal(response.status, 200);
+    assert.equal(
+      (await response.json()).candidates[0].content.parts[0].inlineData.data,
+      "aW1hZ2U=",
+    );
+  }
+});

@@ -218,12 +218,13 @@ export const meta: ProviderAdapter = {
       ["window", "weekly"].map((name) => {
         const value = record(usage[name]),
           used = number(value.used_percent);
-        const minutes = number(value.window_duration_mins);
+        const minutes = number(value.window_duration_mins),
+          reset = number(value.resets_at);
         return window(name, {
           remainingPercent: percent(used === null ? null : 100 - used),
           durationSeconds:
             name === "weekly" ? 604800 : minutes !== null && minutes > 0 ? minutes * 60 : null,
-          resetsAt: timestamp(number(value.resets_at)),
+          resetsAt: reset !== null && reset > 0 ? timestamp(reset) : null,
         });
       }),
     );

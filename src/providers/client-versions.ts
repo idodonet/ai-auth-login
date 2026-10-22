@@ -1,5 +1,7 @@
 // CLIProxyAPI 20c9095: misc/antigravity_version.go and executor/helps/xai_version.go.
 type Client = "antigravity" | "xai";
+// Management-center 714de076 quota requests use this profile, independently of generation.
+export const antigravityQuotaUserAgent = (): string => "antigravity/hub/2.23.0 darwin/arm64";
 const fallback = { antigravity: "2.24.0", xai: "1.0.46" };
 const versions = { ...fallback };
 let antigravityExpires = 0;

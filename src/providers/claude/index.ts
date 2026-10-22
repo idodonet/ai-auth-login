@@ -1,7 +1,7 @@
 import { reasoningPrefix, compactionPrefix } from "../../protocols/capsules.js";
 import { requestBody } from "../../protocols/openai.js";
 import { ok, fail } from "../../result.js";
-import type { Result } from "../../types.js";
+import type { QuotaBalance, Result } from "../../types.js";
 import type { ProviderAdapter, CredentialState, ProviderContext, JsonValue } from "../contract.js";
 import { executeAnthropic } from "../../protocols/anthropic.js";
 import { createPKCE, createOAuthSession } from "../../auth/oauth.js";
@@ -14,7 +14,7 @@ import {
   record as quotaRecord,
   number,
   percent,
-  timestamp,
+  resetTimestamp,
   window,
 } from "../quota.js";
 
@@ -28,6 +28,8 @@ const controlHeaders = {
   Accept: "application/json, text/plain, */*",
   "Content-Type": "application/json",
   "User-Agent": "axios/1.15.2",
+  "Accept-Encoding": "gzip, compress, deflate, br",
+  Connection: "close",
 };
 const text = (value: unknown): string | null =>
   typeof value === "string" && value.trim() ? value : null;
@@ -338,43 +340,109 @@ export const claude: ProviderAdapter = {
       headers: {
         Authorization: `Bearer ${token}`,
         "anthropic-beta": "oauth-2025-04-20",
+        Accept: "application/json",
         "User-Agent": "claude-cli/2.1.280 (external, cli)",
         "Content-Type": "application/json",
       },
     });
     if (!result.ok) return result;
-    const windows = Object.entries(result.value).flatMap(([name, value]) => {
-      const usage = quotaRecord(value),
-        used = number(usage.utilization);
-      if (used === null && !usage.resets_at) return [];
+    const payload = result.value;
+    // Match management-center's explicit plan keys. Usage/balance objects are not
+    // additional rolling limits merely because they expose a utilization field.
+    const keys = [
+      "five_hour",
+      "seven_day",
+      "seven_day_oauth_apps",
+      "seven_day_opus",
+      "seven_day_sonnet",
+      "seven_day_cowork",
+      "iguana_necktie",
+    ];
+    const dollarFields = ["limit_dollars", "used_dollars", "remaining_dollars"];
+    const balances: QuotaBalance[] = [];
+    for (const [name, value] of Object.entries(payload)) {
+      if (["five_hour", "seven_day", "extra_usage"].includes(name)) continue;
+      const usage = quotaRecord(value);
+      const complete = [...dollarFields, "utilization", "resets_at"].every((key) =>
+        Object.hasOwn(usage, key),
+      );
+      const partialCloudCredits =
+        name === "iguana_necktie" &&
+        "utilization" in usage &&
+        dollarFields.some((key) => number(usage[key]) !== null);
+      if (!complete && !partialCloudCredits) continue;
+      const used = number(usage.utilization);
+      balances.push({
+        id: name,
+        name,
+        remainingPercent: percent(used === null ? null : 100 - used),
+        remaining: number(usage.remaining_dollars),
+        limit: number(usage.limit_dollars),
+        unit: "usd",
+        resetsAt: resetTimestamp(usage.resets_at),
+      });
+    }
+    const candidates = (Array.isArray(payload.limits) ? payload.limits : [])
+      .map(quotaRecord)
+      .filter((limit) => {
+        const model = quotaRecord(quotaRecord(limit.scope).model);
+        const name = text(model.display_name)?.trim().toLowerCase();
+        return (
+          text(limit.kind)?.trim().toLowerCase() === "weekly_scoped" &&
+          (name === "fable" || name === "fable 5") &&
+          number(limit.percent) !== null
+        );
+      });
+    const fable = candidates.find((limit) => limit.is_active === true) ?? candidates[0];
+    const windows = keys.flatMap((name) => {
+      const usage = quotaRecord(payload[name]);
+      if (!("utilization" in usage) || balances.some((balance) => balance.id === name)) return [];
+      if (name === "iguana_necktie" && fable) return [];
+      const used = number(usage.utilization);
       return [
         window(name, {
+          id: name === "iguana_necktie" ? "seven-day-fable" : name.replaceAll("_", "-"),
           remainingPercent: percent(used === null ? null : 100 - used),
-          resetsAt: timestamp(usage.resets_at),
-          durationSeconds:
-            name === "five_hour"
-              ? 18000
-              : name.startsWith("seven_day") || name === "iguana_necktie"
-                ? 604800
-                : null,
+          resetsAt: resetTimestamp(usage.resets_at),
+          durationSeconds: name === "five_hour" ? 18000 : 604800,
         }),
       ];
     });
-    const extra = quotaRecord(result.value.extra_usage);
+    if (fable) {
+      windows.push(
+        window("seven_day_fable", {
+          id: "seven-day-fable",
+          scope: "Fable",
+          remainingPercent: percent(100 - number(fable.percent)!),
+          resetsAt: resetTimestamp(fable.resets_at),
+          durationSeconds: 604800,
+        }),
+      );
+    }
+    const extra = quotaRecord(payload.extra_usage);
     if (extra.is_enabled === true) {
       const limit = number(extra.monthly_limit),
         used = number(extra.used_credits),
         utilization = number(extra.utilization);
-      windows.push(
-        window("extra-usage", {
-          limit,
-          remaining: limit !== null && used !== null ? Math.max(0, limit - used) : null,
-          remainingPercent: percent(utilization === null ? null : 100 - utilization),
-          unit: "usd-cents",
-        }),
-      );
+      balances.push({
+        id: "extra-usage",
+        name: "extra-usage",
+        limit,
+        remaining: limit !== null && used !== null ? Math.max(0, limit - used) : null,
+        remainingPercent: percent(utilization === null ? null : 100 - utilization),
+        unit: "usd-cents",
+        resetsAt: null,
+      });
     }
-    return quota(windows);
+    const observed =
+      ["five_hour", "seven_day", "extra_usage", "limits"].some((key) => key in payload) ||
+      Object.values(payload).some((value) => {
+        const usage = quotaRecord(value);
+        return "utilization" in usage && "resets_at" in usage;
+      }) ||
+      balances.length > 0;
+    if (!observed) return fail("provider-error", "Claude returned no quota observation.");
+    return quota(windows, true, { balances });
   },
   async listModels() {
     return ok(models);

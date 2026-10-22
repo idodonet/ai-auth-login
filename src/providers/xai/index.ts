@@ -4,11 +4,11 @@ import { estimateTokens } from "../../protocols/tokens.js";
 import { executeVideo } from "./videos.js";
 import { createDeviceSession } from "../../auth/device.js";
 import { fail, ok } from "../../result.js";
-import type { Result } from "../../types.js";
+import type { QuotaBalance, QuotaWindow, Result } from "../../types.js";
 import type { CredentialState, ProviderAdapter, ProviderContext } from "../contract.js";
 import { executeOpenAI, protocolError } from "../../protocols/openai.js";
 import { executeChat, normalizeResponsesResponse } from "../../protocols/responses.js";
-import { quota, quotaJSON, record, number, percent, timestamp, window } from "../quota.js";
+import { quota, quotaJSON, record, number, percent, resetTimestamp, window } from "../quota.js";
 import { clientVersion } from "../client-versions.js";
 
 const clientID = "b1a00492-073a-47ea-816f-4c329264a828";
@@ -304,11 +304,12 @@ export const xai: ProviderAdapter = {
     if (state.credentials.apiKey) return quota([], false);
     const token = state.credentials.accessToken;
     if (typeof token !== "string" || !token) return fail("auth-required", "xAI login is required.");
+    const version = clientVersion("xai");
     const h: Record<string, string> = {
       Authorization: `Bearer ${token}`,
       "x-xai-token-auth": "xai-grok-cli",
-      "x-grok-client-version": "0.2.91",
-      "user-agent": "grok-pager/0.2.91 grok-shell/0.2.91 (macos; aarch64)",
+      "x-grok-client-version": version,
+      "user-agent": `grok-pager/${version} grok-shell/${version} (macos; aarch64)`,
       accept: "*/*",
     };
     if (typeof state.credentials.subject === "string") h["x-userid"] = state.credentials.subject;
@@ -317,77 +318,136 @@ export const xai: ProviderAdapter = {
         quotaJSON(context, `https://cli-chat-proxy.grok.com/v1/billing${suffix}`, { headers: h }),
       ),
     );
-    const windows = results.flatMap((result, index) => {
-      if (!result.ok) return [];
-      const config = record(result.value.config),
-        period = record(config.currentPeriod ?? config.current_period);
-      const usedPercent = number(config.creditUsagePercent ?? config.credit_usage_percent);
-      if (index === 0) {
-        const resetsAt = timestamp(
-          period.end ?? config.billingPeriodEnd ?? config.billing_period_end,
-        );
-        const start = timestamp(period.start);
-        const durationSeconds =
-          start && resetsAt && Date.parse(resetsAt) > Date.parse(start)
-            ? (Date.parse(resetsAt) - Date.parse(start)) / 1000
-            : null;
-        const products = config.productUsage ?? config.product_usage;
-        return [
-          window(String(period.type ?? "weekly"), {
-            durationSeconds,
-            remainingPercent: percent(usedPercent === null ? null : 100 - usedPercent),
-            resetsAt,
-          }),
-          ...(Array.isArray(products)
-            ? products.map((value) => {
-                const product = record(value),
-                  used = number(product.usagePercent ?? product.usage_percent);
-                return window(String(product.product ?? "product"), {
-                  remainingPercent: percent(used === null ? null : 100 - used),
-                  resetsAt,
-                  durationSeconds,
-                });
-              })
-            : []),
-        ];
-      }
-      const cents = (value: unknown) => number(record(value).val ?? value);
-      const limit = cents(config.monthlyLimit ?? config.monthly_limit),
-        used = cents(config.used);
-      const cap = cents(config.onDemandCap ?? config.on_demand_cap);
-      const extra =
-        cents(config.onDemandUsed ?? config.on_demand_used) ??
-        (used !== null && limit !== null ? Math.max(0, used - limit) : null);
-      const end = timestamp(config.billingPeriodEnd ?? config.billing_period_end);
-      const balance = cents(config.prepaidBalance ?? config.prepaid_balance);
-      return [
-        window("monthly", {
-          limit,
-          remaining: limit !== null && used !== null ? Math.max(0, limit - used) : null,
-          remainingPercent:
-            limit !== null && limit > 0 && used !== null
-              ? percent(100 - (used / limit) * 100)
-              : null,
-          unit: "usd-cents",
-          resetsAt: end,
-        }),
-        ...(cap === null
-          ? []
-          : [
-              window("on-demand", {
-                limit: cap,
-                remaining: extra === null ? null : Math.max(0, cap - extra),
-                remainingPercent:
-                  cap > 0 && extra !== null ? percent(100 - (extra / cap) * 100) : null,
-                unit: "usd-cents",
-                resetsAt: end,
-              }),
-            ]),
-        ...(balance === null ? [] : [window("prepaid", { remaining: balance, unit: "usd-cents" })]),
-      ];
-    });
+    if (context.signal.aborted) return fail("cancelled", "Quota request cancelled.");
     if (results.every((result) => !result.ok)) return results[0];
-    return quota(windows);
+    const configs = results.flatMap((result) => (result.ok ? [record(result.value.config)] : []));
+    const summaries = configs.map((config) => {
+      const period = record(config.currentPeriod ?? config.current_period);
+      const rawType = typeof period.type === "string" ? period.type.trim() : "";
+      const type = rawType.toLowerCase();
+      const usedPercent = number(config.creditUsagePercent ?? config.credit_usage_percent);
+      const products = config.productUsage ?? config.product_usage;
+      const usageBreakdown = Array.isArray(products)
+        ? products.flatMap((value, index) => {
+            if (!value || typeof value !== "object" || Array.isArray(value)) return [];
+            const product = record(value);
+            return [
+              {
+                name:
+                  typeof product.product === "string" && product.product.trim()
+                    ? product.product.trim()
+                    : `Product ${index + 1}`,
+                usedPercent: percent(number(product.usagePercent ?? product.usage_percent)),
+              },
+            ];
+          })
+        : [];
+      // Usage and dates stay in one response: monthly spending must never fill a weekly gap.
+      const weekly =
+        type.includes("weekly") ||
+        (!type.includes("monthly") && (usedPercent !== null || usageBreakdown.length > 0));
+      const resetsAt = resetTimestamp(
+        period.end ?? config.billingPeriodEnd ?? config.billing_period_end,
+      );
+      const start = resetTimestamp(
+        period.start ?? config.billingPeriodStart ?? config.billing_period_start,
+      );
+      const durationSeconds =
+        start && resetsAt && Date.parse(resetsAt) > Date.parse(start)
+          ? (Date.parse(resetsAt) - Date.parse(start)) / 1000
+          : null;
+      return { config, rawType, weekly, usedPercent, usageBreakdown, resetsAt, durationSeconds };
+    });
+    const active = summaries.find((summary) => summary.weekly);
+    const usageBreakdown =
+      summaries.find((summary) => summary.usageBreakdown.length)?.usageBreakdown ?? [];
+    const windows: QuotaWindow[] =
+      active && (active.usedPercent !== null || active.resetsAt || usageBreakdown.length)
+        ? [
+            window(active.rawType || "weekly", {
+              id: "weekly",
+              durationSeconds: active.durationSeconds,
+              remainingPercent: percent(
+                active.usedPercent === null ? null : 100 - active.usedPercent,
+              ),
+              resetsAt: active.resetsAt,
+            }),
+          ]
+        : [];
+    const cents = (value: unknown) => number(record(value).val ?? value);
+    const amount = (camel: string, snake = camel): number | null => {
+      for (const config of configs) {
+        const value = cents(config[camel] ?? config[snake]);
+        if (value !== null) return value;
+      }
+      return null;
+    };
+    const limit = amount("monthlyLimit", "monthly_limit");
+    const used = amount("used");
+    const cap = amount("onDemandCap", "on_demand_cap");
+    const explicitExtra = amount("onDemandUsed", "on_demand_used");
+    const extra =
+      explicitExtra ?? (used !== null && limit !== null ? Math.max(0, used - limit) : null);
+    const end =
+      summaries
+        .filter(
+          ({ config, weekly }) =>
+            !weekly ||
+            cents(config.monthlyLimit ?? config.monthly_limit) !== null ||
+            cents(config.used) !== null,
+        )
+        .map(({ config }) => resetTimestamp(config.billingPeriodEnd ?? config.billing_period_end))
+        .find((value) => value !== null) ?? null;
+    const prepaid = amount("prepaidBalance", "prepaid_balance");
+    const balances: QuotaBalance[] = [];
+    const budget = (name: string, limit: number | null, used: number | null): QuotaBalance => ({
+      id: name,
+      name,
+      limit,
+      remaining: limit !== null && used !== null ? Math.max(0, limit - used) : null,
+      remainingPercent:
+        limit !== null && limit > 0 && used !== null ? percent(100 - (used / limit) * 100) : null,
+      unit: "usd-cents",
+      resetsAt: end,
+    });
+    if (
+      (limit !== null || used !== null || end !== null) &&
+      !(windows.length && limit === 0 && used === 0)
+    ) {
+      balances.push(budget("monthly", limit, used));
+    }
+    if (cap !== null || explicitExtra !== null) balances.push(budget("on-demand", cap, extra));
+    if (prepaid !== null)
+      balances.push({
+        id: "prepaid",
+        name: "prepaid",
+        remaining: prepaid,
+        limit: null,
+        remainingPercent: null,
+        unit: "usd-cents",
+        resetsAt: null,
+      });
+    const warnings = results.flatMap((result, index) =>
+      result.ok
+        ? []
+        : [
+            {
+              source: index === 0 ? "weekly-billing" : "monthly-billing",
+              message: result.error.message,
+            },
+          ],
+    );
+    if (!windows.length && !balances.length && !usageBreakdown.length) {
+      const failure = results.find((result) => !result.ok);
+      return failure && !failure.ok
+        ? failure
+        : fail("provider-error", "xAI returned no quota or billing data.");
+    }
+    return quota(windows, true, {
+      ...(balances.length ? { balances } : {}),
+      ...(usageBreakdown.length ? { usageBreakdown } : {}),
+      ...(warnings.length ? { warnings } : {}),
+    });
   },
   async listModels() {
     return ok(models.map((id) => ({ id, object: "model" as const, created: 0, owned_by: "xai" })));

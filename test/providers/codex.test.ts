@@ -82,7 +82,7 @@ test("Codex device completes exchange and cancellation returns structured failur
     assert.equal(result.error.code, "cancelled");
   }
 });
-test("Codex quota normalizes weekly and extra model limits; models use provider catalog", async () => {
+test("Codex quota normalizes weekly and additional scopes; models use provider catalog", async () => {
   const ctx = context((url) =>
     url.includes("/wham/usage")
       ? Response.json({
@@ -106,7 +106,8 @@ test("Codex quota normalizes weekly and extra model limits; models use provider 
   assert.ok(quota.ok);
   assert.equal(quota.value.windows[0]?.remainingPercent, 75);
   assert.equal(quota.value.windows[0]?.name, "weekly");
-  assert.equal(quota.value.windows[1]?.model, "spark");
+  assert.equal(quota.value.windows[1]?.model, null);
+  assert.equal(quota.value.windows[1]?.scope, "spark");
   const models = await codex.listModels(state, ctx);
   assert.ok(models.ok);
   assert.equal(models.value[0]?.id, "gpt-codex");
@@ -298,4 +299,162 @@ test("Codex forwards supported caller metadata while keeping provider credential
       }),
     );
   }
+});
+
+// Structural cases follow management-center 714de076 buildCodexQuotaWindows and
+// its tests/codexQuota.test.ts CURRENT_CODEX_USAGE_PAYLOAD. No live account data.
+test("Codex quota classifies primary weekly limits without fabricating a five-hour bucket", async () => {
+  const result = await codex.getQuota(
+    state,
+    context(() =>
+      Response.json({
+        rate_limit: {
+          primary_window: { used_percent: 1, limit_window_seconds: 604800, reset_at: 1785902974 },
+          secondary_window: null,
+        },
+        additional_rate_limits: [
+          {
+            limit_name: "GPT-5.3-Codex-Spark",
+            metered_feature: "codex_bengalfox",
+            rate_limit: {
+              primary_window: {
+                used_percent: 0,
+                limit_window_seconds: 604800,
+                reset_at: 1785903197,
+              },
+            },
+          },
+        ],
+        rate_limit_reset_credits: { available_count: 1 },
+      }),
+    ),
+  );
+  assert.ok(result.ok);
+  assert.deepEqual(
+    result.value.windows.map((w) => [w.name, w.remainingPercent, w.scope, w.model]),
+    [
+      ["weekly", 99, "codex", null],
+      ["weekly", 100, "GPT-5.3-Codex-Spark", null],
+    ],
+  );
+  assert.deepEqual(result.value.balances, []);
+});
+test("Codex quota accepts camelCase numeric strings, reordered durations and monthly scopes", async () => {
+  const result = await codex.getQuota(
+    state,
+    context(() =>
+      Response.json({
+        rateLimit: {
+          primaryWindow: {
+            usedPercent: "25",
+            limitWindowSeconds: "2592000",
+            resetAt: "1800000000000",
+          },
+          secondaryWindow: {
+            usedPercent: "90",
+            limitWindowSeconds: "18000",
+            resetAt: "1800000000",
+          },
+        },
+        codeReviewRateLimit: { primaryWindow: { usedPercent: "0", limitWindowSeconds: "604800" } },
+        additionalRateLimits: [
+          { meteredFeature: "extra-feature", rateLimit: { primaryWindow: { usedPercent: "50" } } },
+        ],
+      }),
+    ),
+  );
+  assert.ok(result.ok);
+  assert.deepEqual(
+    result.value.windows.map((w) => [w.name, w.remainingPercent, w.scope]),
+    [
+      ["5-hour", 10, "codex"],
+      ["monthly", 75, "codex"],
+      ["weekly", 100, "code-review"],
+      ["5-hour", 50, "extra-feature"],
+    ],
+  );
+  assert.equal(result.value.windows[0]?.resetsAt, new Date(1800000000000).toISOString());
+  assert.equal(result.value.windows[1]?.resetsAt, new Date(1800000000000).toISOString());
+  assert.equal(new Set(result.value.windows.map((w) => w.id)).size, 4);
+});
+test("Codex exhausted fallback requires reset evidence and preserves explicit percentages", async () => {
+  const result = await codex.getQuota(
+    state,
+    context(() =>
+      Response.json({
+        rate_limit: {
+          allowed: false,
+          primary_window: { reset_after_seconds: "60" },
+          secondary_window: {},
+        },
+        code_review_rate_limit: {
+          limitReached: true,
+          primaryWindow: { usedPercent: 0, resetAt: 1800000000 },
+        },
+        additional_rate_limits: [
+          { rate_limit: { limit_reached: true, primary_window: { reset_at: -1 } } },
+        ],
+      }),
+    ),
+  );
+  assert.ok(result.ok);
+  assert.deepEqual(
+    result.value.windows.map((w) => w.remainingPercent),
+    [0, null, 100, null],
+  );
+  assert.ok(result.value.windows[0]?.resetsAt);
+  assert.equal(result.value.windows[3]?.resetsAt, null);
+});
+test("Codex credits are separate balances including zero and unlimited, never reset credits", async () => {
+  for (const [credits, expected] of [
+    [
+      { has_credits: false, balance: "0" },
+      { remaining: 0, unlimited: false },
+    ],
+    [{ balance: " 12.50 " }, { remaining: 12.5, unlimited: false }],
+    [
+      { balance: null, unlimited: true },
+      { remaining: null, unlimited: true },
+    ],
+    [{ balance: -1 }, null],
+    [{ balance: "not available" }, null],
+  ] as const) {
+    let calls = 0;
+    const result = await codex.getQuota(
+      state,
+      context((url) => {
+        calls++;
+        assert.equal(url, "https://chatgpt.com/backend-api/wham/usage");
+        return Response.json({ credits, rate_limit_reset_credits: { available_count: 4 } });
+      }),
+    );
+    assert.ok(result.ok);
+    assert.equal(calls, 1);
+    assert.deepEqual(result.value.windows, []);
+    assert.equal(result.value.balances?.length, expected ? 1 : 0);
+    if (expected) {
+      assert.equal(result.value.balances?.[0]?.remaining, expected.remaining);
+      assert.equal(result.value.balances?.[0]?.unlimited, expected.unlimited);
+      assert.equal(result.value.balances?.[0]?.unit, "credits");
+      assert.equal(result.value.balances?.[0]?.remainingPercent, null);
+    }
+  }
+});
+test("Codex quota rejects malformed response containers and does not fetch for API keys", async () => {
+  for (const body of [null, [], "invalid"]) {
+    const result = await codex.getQuota(
+      state,
+      context(() => Response.json(body)),
+    );
+    assert.ok(!result.ok);
+    assert.equal(result.error.code, "provider-error");
+  }
+  const result = await codex.getQuota(
+    { ...state, credentials: { apiKey: "key" } },
+    context(() => {
+      assert.fail("API-key quota must not fetch subscription data");
+    }),
+  );
+  assert.ok(result.ok);
+  assert.equal(result.value.supported, false);
 });

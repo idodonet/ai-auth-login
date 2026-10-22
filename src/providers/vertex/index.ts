@@ -336,9 +336,18 @@ export const vertex: ProviderAdapter = {
       // Imagen is listed in the upstream Vertex catalog but uses predict, not
       // GenerateContent. Adapt predictions back to Gemini before translation.
       if (requestedModel.startsWith("imagen-") && action !== "count") {
-        const prompt = (body.contents as any)?.[0]?.parts?.[0]?.text;
-        if (typeof prompt !== "string" || !prompt)
-          return protocolError("Imagen requires a text prompt");
+        const contentPrompt = body.contents?.[0]?.parts?.[0]?.text;
+        const messagePrompt = Array.isArray(body.messages)
+          ? body.messages.find(
+              (message: any) => typeof message?.content === "string" && message.content,
+            )?.content
+          : undefined;
+        // Match the executor's native Imagen fallback order as well as the
+        // translated Chat contents envelope.
+        const prompt = [contentPrompt, messagePrompt, body.prompt].find(
+          (value) => typeof value === "string" && value,
+        );
+        if (!prompt) return protocolError("Imagen requires a text prompt");
         const config = body.generationConfig as Record<string, any> | undefined;
         const instance: Record<string, unknown> = { prompt };
         if (body.negativePrompt !== undefined) instance.negativePrompt = body.negativePrompt;
