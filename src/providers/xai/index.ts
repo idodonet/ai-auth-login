@@ -4,6 +4,7 @@ import { estimateTokens } from "../../protocols/tokens.js";
 import { executeVideo } from "./videos.js";
 import { createDeviceSession } from "../../auth/device.js";
 import { fail, ok } from "../../result.js";
+import { rateLimitFailure } from "../../http.js";
 import type { QuotaBalance, QuotaWindow, Result } from "../../types.js";
 import type { CredentialState, ProviderAdapter, ProviderContext } from "../contract.js";
 import { executeOpenAI, protocolError } from "../../protocols/openai.js";
@@ -231,16 +232,14 @@ export const xai: ProviderAdapter = {
           signal: context.signal,
           redirect: "error",
         });
+        if (response.status === 429)
+          return rateLimitFailure(response, "xAI API key validation was rate limited.");
         await response.body?.cancel().catch(() => {});
         if (response.status === 401 || response.status === 403) {
           return fail("auth-required", "xAI API key is invalid.");
         }
         if (!response.ok) {
-          return fail(
-            response.status === 429 ? "rate-limited" : "provider-error",
-            "Could not validate xAI API key.",
-            true,
-          );
+          return fail("provider-error", "Could not validate xAI API key.", true);
         }
         return ok(state);
       } catch {
@@ -277,13 +276,15 @@ export const xai: ProviderAdapter = {
         context,
       );
       if (!response.ok) {
+        if (response.status === 429)
+          return rateLimitFailure(response, "xAI token refresh was rate limited.");
         const data = (await response.json().catch(() => null)) as Record<string, unknown> | null;
         const revoked =
           response.status === 401 || response.status === 403 || data?.error === "invalid_grant";
         return fail(
-          response.status === 429 ? "rate-limited" : revoked ? "auth-required" : "provider-error",
+          revoked ? "auth-required" : "provider-error",
           "Could not refresh xAI login.",
-          response.status === 429 || response.status >= 500,
+          response.status >= 500,
         );
       }
       return credentials((await response.json()) as Record<string, unknown>, state);
@@ -319,7 +320,14 @@ export const xai: ProviderAdapter = {
       ),
     );
     if (context.signal.aborted) return fail("cancelled", "Quota request cancelled.");
-    if (results.every((result) => !result.ok)) return results[0];
+    if (results.every((result) => !result.ok)) {
+      const limited = results.find((result) => result.error.code === "rate-limited");
+      if (!limited) return results[0];
+      const wait = Math.max(...results.map((result) => result.error.retryAfterSeconds ?? -1));
+      return wait < 0
+        ? limited
+        : { ok: false, error: { ...limited.error, retryAfterSeconds: wait } };
+    }
     const configs = results.flatMap((result) => (result.ok ? [record(result.value.config)] : []));
     const summaries = configs.map((config) => {
       const period = record(config.currentPeriod ?? config.current_period);

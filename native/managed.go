@@ -7,7 +7,9 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"strconv"
 	"sync/atomic"
+	"time"
 
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	upstream "github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor"
@@ -20,6 +22,32 @@ import (
 // retains its upstream socket between commands and repairs stale connections.
 var managedCodex = upstream.NewCodexWebsocketsExecutor(codexConfig())
 var managedXAI = upstream.NewXAIWebsocketsExecutor(&config.Config{})
+
+func managedRetryHeaders(err error, status int) http.Header {
+	headers := make(http.Header)
+	var upstreamHeaders interface{ Headers() http.Header }
+	if errors.As(err, &upstreamHeaders) {
+		copyRetryHeaders(headers, upstreamHeaders.Headers())
+	}
+	if status != http.StatusTooManyRequests || headers.Get("Retry-After") != "" || headers.Get("Retry-After-Ms") != "" {
+		return headers
+	}
+	var wait interface{ RetryAfter() *time.Duration }
+	if errors.As(err, &wait) {
+		if duration := wait.RetryAfter(); duration != nil && *duration >= 0 {
+			milliseconds := duration.Milliseconds()
+			if *duration%time.Millisecond != 0 {
+				milliseconds++
+			}
+			headers.Set("Retry-After-Ms", strconv.FormatInt(milliseconds, 10))
+			return headers
+		}
+	}
+	// Some executor handshake errors omit upstream headers. Surface the
+	// throttle without an automatic retry when the wait is unknown.
+	headers.Set("X-Should-Retry", "false")
+	return headers
+}
 
 func managedResponses(c command, input io.Reader) error {
 	raw, err := io.ReadAll(io.LimitReader(input, 256*1024*1024+1))
@@ -73,8 +101,10 @@ func managedResponses(c command, input io.Reader) error {
 		if errors.As(err, &typed) && typed.StatusCode() >= 400 && typed.StatusCode() <= 599 {
 			status = typed.StatusCode()
 		}
+		headers := managedRetryHeaders(err, status)
+		headers.Set("Content-Type", "application/json")
 		payload, _ := json.Marshal(map[string]any{"error": map[string]string{"message": err.Error(), "type": "upstream_error"}})
-		return emit(metadata{Status: status, Headers: [][2]string{{"content-type", "application/json"}}}, bytes.NewReader(payload))
+		return emit(metadata{Status: status, Headers: pairs(headers)}, bytes.NewReader(payload))
 	}
 	reader, writer := io.Pipe()
 	defer reader.Close()
@@ -85,9 +115,17 @@ func managedResponses(c command, input io.Reader) error {
 			if chunk.Err != nil {
 				var status interface{ StatusCode() int }
 				if errors.As(chunk.Err, &status) {
-					payload, _ := json.Marshal(map[string]any{"type": "error", "error": map[string]any{
+					details := map[string]any{
 						"message": chunk.Err.Error(), "type": "upstream_error", "code": "upstream_error", "status": status.StatusCode(),
-					}})
+					}
+					retry := managedRetryHeaders(chunk.Err, status.StatusCode())
+					if value := retry.Get("Retry-After"); value != "" {
+						details["retry_after"] = value
+					}
+					if value := retry.Get("Retry-After-Ms"); value != "" {
+						details["retry_after_ms"] = value
+					}
+					payload, _ := json.Marshal(map[string]any{"type": "error", "error": details})
 					_, failure = writer.Write(append(append([]byte("data: "), payload...), '\n', '\n'))
 					return
 				}

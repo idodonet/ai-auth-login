@@ -9,3 +9,5 @@ dist-test/
 .provider-state.json.tmp
 .npmrc
 native/bin/
+native/ai-auth-login-native
+test/

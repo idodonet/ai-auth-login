@@ -4,9 +4,13 @@ import OpenAI from "openai";
 import { ProviderSession } from "../src/session.js";
 import type { Provider, Result } from "../src/types.js";
 
-function unwrap<T>(result: Result<T>): T {
-  assert.ok(result.ok, result.ok ? "" : JSON.stringify(result.error));
-  return result.value;
+function unwrap<T = any>(result: unknown): T {
+  if (result && typeof result === "object" && "ok" in result) {
+    const settled = result as Result<T>;
+    assert.ok(settled.ok, settled.ok ? "" : JSON.stringify(settled.error));
+    return settled.value;
+  }
+  return result as T;
 }
 const model = { id: "fixture-model", object: "model", created: 12, owned_by: "fixture" };
 const completion = {
@@ -419,20 +423,17 @@ test("callback completion returns displayable failures and does not destroy prev
       if (login.kind !== "callback") {
         throw new Error("Expected callback");
       }
-      const invalid = await login.complete(
-        "http://localhost:1455/auth/callback?state=wrong&code=fixture-code",
+      await assert.rejects(
+        login.complete("http://localhost:1455/auth/callback?state=wrong&code=fixture-code"),
+        (error: unknown) => (error as { code?: string }).code === "invalid-callback",
       );
-      assert.equal(invalid.ok, false);
-      if (!invalid.ok) {
-        assert.equal(invalid.error.code, "invalid-callback");
-      }
       assert.equal(session.exportState(), previous);
       assert.equal(changes, 0);
       const authorization = new URL(login.url);
       const callback = new URL(authorization.searchParams.get("redirect_uri")!);
       callback.searchParams.set("state", authorization.searchParams.get("state")!);
       callback.searchParams.set("code", "fixture-code");
-      unwrap(await login.complete(callback.href));
+      await login.complete(callback.href);
       assert.equal(session.provider, "codex");
       assert.equal(changes, 1);
       const restored = fixtureSession({ state: session.exportState()! });

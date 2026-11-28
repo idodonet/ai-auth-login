@@ -39,21 +39,20 @@ import { ProviderSession } from "ai-auth-login";
 const session = new ProviderSession({ state: savedState });
 session.onStateChange(saveState);
 
+// Session operations return their result directly and throw SessionError on failure.
 const auth = await session.checkAuth();
-console.log(auth);
 
-if (auth.ok && !auth.value.valid) {
-  const started = await session.beginAuth("codex", { method: "callback" });
+if (!auth.valid) {
+  const login = await session.beginAuth("codex", { method: "callback" });
 
-  if (started.ok && started.value.kind === "callback") {
-    openBrowser(started.value.url);
-    const completed = await started.value.complete(await askForCallbackURL());
-    console.log(completed);
+  if (login.kind === "callback") {
+    openBrowser(login.url);
+    await login.complete(await askForCallbackURL());
   }
 }
 ```
 
-`.ok` means the operation succeeded; `auth.value.valid` means the credentials are valid. `savedState` is opaque JSON containing secrets. Your application supplies `saveState`, `openBrowser`, and `askForCallbackURL`; save state securely and remove it when the listener receives `null`.
+`auth.valid` reports whether the saved credentials are still valid; failures throw a `SessionError` with a machine-readable `code`. `savedState` is opaque JSON containing secrets. Your application supplies `saveState`, `openBrowser`, and `askForCallbackURL`; save state securely and remove it when the listener receives `null`.
 
 ## SDK
 
@@ -61,21 +60,17 @@ Use the authenticated session to create an OpenAI SDK client:
 
 ```ts
 const client = await session.createSDK();
-
-if (client.ok) {
-  const answer = await client.value.responses.create({
-    model: "your-model",
-    input: "Hello!",
-  });
-
-  console.log(answer.output_text);
-}
+const answer = await client.responses.create({
+  model: "your-model",
+  input: "Hello!",
+});
+console.log(answer.output_text);
 
 await session.close();
 ```
 
-The [login example](examples/basic.ts) shows browser/device login and state persistence; the [short SDK example](examples/sdk.ts) shows a request using saved state. The [SDK reference](docs/sdk.md) covers the full API and lifecycle. Expected package failures return `Result<T>`; OpenAI SDK requests throw the usual SDK errors.
+The [login example](examples/basic.ts) shows browser/device login and state persistence; the [short SDK example](examples/sdk.ts) shows a request using saved state. The [SDK reference](docs/sdk.md) covers the full API and lifecycle. Package operations throw `SessionError` (with `code`, `retryable`, and upstream `status`/`retryAfterSeconds` when present); OpenAI SDK requests throw the usual SDK errors.
 
-[Contributing](CONTRIBUTING.md) covers code style and checks. [GitHub and release setup](docs/releasing.md) covers publishing and version tags.
+[Contributing](CONTRIBUTING.md) covers code style, checks, and the release process.
 
 Provider behavior and catalogs are ported from [CLIProxyAPI](https://github.com/router-for-me/CLIProxyAPI). MIT licensed; upstream attribution is preserved in [NOTICE](NOTICE).

@@ -72,8 +72,9 @@ async function fixture(
   server.on("upgrade", (request, socket, head) => {
     upgrades++;
     if (options.reject) {
+      const retry = options.reject === 429 ? "Retry-After: 120\r\n" : "";
       socket.end(
-        `HTTP/1.1 ${options.reject} Fixture\r\nContent-Length: 0\r\nConnection: close\r\n\r\n`,
+        `HTTP/1.1 ${options.reject} Fixture\r\n${retry}Content-Length: 0\r\nConnection: close\r\n\r\n`,
       );
       return;
     }
@@ -123,8 +124,7 @@ async function fixture(
         maxRetries: 0,
         streamRetries,
       });
-      assert.ok(result.ok, result.ok ? undefined : JSON.stringify(result.error));
-      return result.value;
+      return result;
     },
     async close() {
       await session.close();
@@ -236,8 +236,20 @@ for (const provider of ["codex", "xai"] as const) {
         const f = await fixture(provider, { reject });
         try {
           const sdk = await f.sdk();
-          await assert.rejects(() => sdk.responses.create({ model: "fixture", input: "denied" }));
+          await assert.rejects(
+            () => sdk.responses.create({ model: "fixture", input: "denied" }, { maxRetries: 1 }),
+            (error: unknown) =>
+              error instanceof Error &&
+              "status" in error &&
+              error.status === reject &&
+              (reject !== 429 ||
+                ("headers" in error &&
+                  error.headers instanceof Headers &&
+                  (error.headers.get("retry-after") === "120" ||
+                    error.headers.get("x-should-retry") === "false"))),
+          );
           assert.equal(f.counts().httpCalls, 0);
+          assert.equal(f.counts().upgrades, 1);
           assert.equal(f.counts().messages, 0);
         } finally {
           await f.close();
@@ -357,3 +369,47 @@ for (const provider of ["codex", "xai"] as const) {
     },
   );
 }
+
+test(
+  "managed Responses surfaces a terminal 429 without replaying the generation",
+  { timeout: 6000 },
+  async () => {
+    const fixtureServer = await fixture("codex", {
+      message(socket) {
+        socket.send(
+          JSON.stringify({
+            type: "response.created",
+            response: { id: "fixture", status: "in_progress", output: [] },
+          }),
+        );
+        socket.send(JSON.stringify({ type: "response.output_text.delta", delta: "partial" }));
+        socket.send(
+          JSON.stringify({
+            type: "error",
+            status_code: 429,
+            headers: { "Retry-After": "77" },
+            error: { type: "rate_limit_error", message: "Fixture limit" },
+          }),
+        );
+      },
+    });
+    try {
+      const sdk = await fixtureServer.sdk();
+      await assert.rejects(
+        sdk.responses.create({ model: "fixture", input: "hello" }, { maxRetries: 1 }),
+        (error: unknown) =>
+          error instanceof Error &&
+          "status" in error &&
+          error.status === 429 &&
+          "headers" in error &&
+          error.headers instanceof Headers &&
+          error.headers.get("retry-after") === "77" &&
+          error.headers.get("x-should-retry") === "false",
+      );
+      assert.equal(fixtureServer.counts().messages, 1);
+      assert.equal(fixtureServer.counts().httpCalls, 0);
+    } finally {
+      await fixtureServer.close();
+    }
+  },
+);

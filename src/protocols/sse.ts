@@ -21,6 +21,7 @@ export async function* parseSSE(
     while (true) {
       signal?.throwIfAborted();
       const { value, done } = await reader.read();
+      signal?.throwIfAborted();
       buffer += done ? decoder.decode() : decoder.decode(value, { stream: true });
       if (done && buffer && !/[\r\n]$/.test(buffer)) {
         buffer += "\n";
@@ -35,6 +36,7 @@ export async function* parseSSE(
         if (!line) {
           if (data.length) {
             yield { event: event || "message", data: data.join("\n") };
+            signal?.throwIfAborted();
           }
           event = "";
           data = [];
@@ -54,13 +56,15 @@ export async function* parseSSE(
       if (done) {
         if (data.length) {
           yield { event: event || "message", data: data.join("\n") };
+          signal?.throwIfAborted();
         }
         break;
       }
     }
   } finally {
     signal?.removeEventListener("abort", abort);
-    await reader.cancel().catch(() => {});
+    // A completed event or caller abort must not wait for transport cleanup.
+    void reader.cancel().catch(() => {});
     reader.releaseLock();
   }
 }

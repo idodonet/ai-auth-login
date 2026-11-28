@@ -1,15 +1,17 @@
-import { ProviderSession } from "ai-auth-login";
+import { ProviderSession, SessionError } from "ai-auth-login";
 
 const session = new ProviderSession({ state: process.env.PROVIDER_STATE });
-const client = await session.createSDK();
 
-if (client.ok) {
-  const answer = await client.value.responses.create({
+try {
+  const client = await session.createSDK();
+  const answer = await client.responses.create({
     model: process.env.MODEL ?? "your-model",
     input: "Hello!",
   });
-
   console.log(answer.output_text);
+} catch (error) {
+  if (error instanceof SessionError) console.error(`${error.code}: ${error.message}`);
+  else throw error;
+} finally {
+  await session.close();
 }
-
-await session.close();

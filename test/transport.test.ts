@@ -1,9 +1,18 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
 import { countedFetch, ownResponse } from "../src/transport.js";
 import { normalizeResponsesResponse } from "../src/protocols/responses.js";
+import { parseSSE } from "../src/protocols/sse.js";
 
 const stats = () => ({ startedAt: new Date().toISOString(), requestsSent: 0, requestsFailed: 0 });
+function deferredCleanup() {
+  let resolve!: () => void;
+  const promise = new Promise<void>((finish) => {
+    resolve = finish;
+  });
+  return { promise, resolve };
+}
 test("collecting completed open SSE does not count reader cleanup as failure", async () => {
   for (const contentType of [undefined, "application/json", "text/event-stream"]) {
     for (const type of ["response.completed", "response.incomplete", "response.failed"]) {
@@ -37,6 +46,77 @@ test("collecting completed open SSE does not count reader cleanup as failure", a
       assert.equal(s.requestsSent, 1);
       assert.equal(s.requestsFailed, type === "response.failed" ? 1 : 0);
     }
+  }
+});
+test("a terminal SSE result does not wait for upstream cancellation to finish", async () => {
+  const cancellation = deferredCleanup();
+  let cancelled = 0;
+  const bytes = new TextEncoder().encode(
+    'data: {"type":"response.completed","response":{"id":"r","output":[]}}\n\n',
+  );
+  const stream = new ReadableStream<Uint8Array>({
+    start(controller) {
+      controller.enqueue(bytes);
+    },
+    cancel() {
+      cancelled++;
+      return cancellation.promise;
+    },
+  });
+  try {
+    const response = await Promise.race([
+      normalizeResponsesResponse(new Response(stream)),
+      delay(250, null),
+    ]);
+    assert.ok(response, "completed response waited for upstream cleanup");
+    assert.equal((await response.json()).id, "r");
+    assert.equal(cancelled, 1);
+    assert.equal(stream.locked, false);
+  } finally {
+    cancellation.resolve();
+  }
+});
+test("SSE abort rejects a pending read even when cancellation never settles", async () => {
+  const stop = new AbortController();
+  const cancellation = deferredCleanup();
+  const source = new ReadableStream<Uint8Array>({ cancel: () => cancellation.promise });
+  const next = parseSSE(source, stop.signal).next();
+  stop.abort();
+  try {
+    await assert.rejects(Promise.race([next, delay(250, null)]), { name: "AbortError" });
+    assert.equal(source.locked, false);
+  } finally {
+    cancellation.resolve();
+  }
+});
+test("SSE abort rejects before delivering another event from the same chunk", async () => {
+  const stop = new AbortController();
+  const source = new Response("data: first\n\ndata: second\n\n").body!;
+  const events = parseSSE(source, stop.signal);
+  try {
+    assert.deepEqual((await events.next()).value, { event: "message", data: "first" });
+    stop.abort();
+    await assert.rejects(events.next(), { name: "AbortError" });
+  } finally {
+    await events.return(undefined);
+  }
+});
+test("Responses prefix detection handles an already-aborted signal without awaiting cleanup", async () => {
+  const stop = new AbortController();
+  stop.abort();
+  const cancellation = deferredCleanup();
+  const source = new ReadableStream<Uint8Array>({ cancel: () => cancellation.promise });
+  try {
+    await assert.rejects(
+      Promise.race([
+        normalizeResponsesResponse(new Response(source), stop.signal),
+        delay(250, null),
+      ]),
+      { name: "AbortError" },
+    );
+    assert.equal(source.locked, false);
+  } finally {
+    cancellation.resolve();
   }
 });
 test("counts HTTP, network and SSE errors once per attempt", async () => {

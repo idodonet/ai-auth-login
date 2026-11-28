@@ -37,43 +37,28 @@ session.onStateChange((next) => {
 });
 try {
   if (process.env.UPSTREAM_API_KEY) {
-    const connected = await session.connect("openai-compatibility", {
+    await session.connect("openai-compatibility", {
       kind: "api-key",
       apiKey: process.env.UPSTREAM_API_KEY,
       baseURL: process.env.UPSTREAM_BASE_URL,
     });
-    if (!connected.ok) {
-      throw new Error(connected.error.message);
-    }
   } else {
     const checked = await session.checkAuth();
-    if (!checked.ok) {
-      throw new Error(checked.error.message);
-    }
-    if (!checked.value.valid) {
-      const started = await session.beginAuth("codex");
-      if (!started.ok) {
-        throw new Error(started.error.message);
-      }
-      const login = started.value;
+    if (!checked.valid) {
+      const login = await session.beginAuth("codex");
       console.log("Open in your browser:", login.url);
       if (login.kind === "device") {
         console.log("Code:", login.userCode);
       }
-      const completed =
-        login.kind === "callback"
-          ? await login.complete(await input.question("Paste the full redirect URL: "))
-          : await login.wait();
-      if (!completed.ok) {
-        throw new Error(completed.error.message);
+      if (login.kind === "callback") {
+        await login.complete(await input.question("Paste the full redirect URL: "));
+      } else {
+        await login.wait();
       }
     }
   }
-  const created = await session.createSDK();
-  if (!created.ok) {
-    throw new Error(created.error.message);
-  }
-  console.log((await created.value.models.list()).data);
+  const client = await session.createSDK();
+  console.log((await client.models.list()).data);
   console.log(await session.getAccount(), await session.getQuota());
 } finally {
   input.close();

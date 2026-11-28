@@ -80,6 +80,30 @@ test("Antigravity refresh preserves rotating credentials and rejects malformed s
   assert.equal(account.value?.isFree, true);
 });
 
+test("Antigravity retains valid Retry-After hints on upstream errors", async (t) => {
+  const now = Date.parse("2026-11-24T12:00:00Z");
+  t.mock.method(Date, "now", () => now);
+  const date = new Date(now + 20_000).toUTCString();
+  for (const [header, expected] of [
+    [date, 20],
+    ["15", 15],
+    ["-1", undefined],
+    ["", undefined],
+  ] as const) {
+    const fixture = context(() =>
+      Response.json({}, { status: 429, headers: { "retry-after": header } }),
+    );
+    for (const result of [
+      await antigravity.listModels(state, fixture),
+      await antigravity.getQuota(state, fixture),
+    ]) {
+      assert.equal(result.ok, false);
+      assert.equal(result.error.status, 429);
+      assert.equal(result.error.retryAfterSeconds, expected);
+    }
+  }
+});
+
 test("Antigravity models use the live map and quota uses the quota summary", async () => {
   const ctx = context((url) => {
     if (url.endsWith(":retrieveUserQuotaSummary"))
@@ -197,15 +221,12 @@ test("Antigravity quota tries the next summary host when groups have no usable b
     context((url) => {
       urls.push(url);
       if (urls.length === 1) return Response.json({ groups: [] });
-      if (urls.length === 2)
-        return Response.json({ groups: [{ buckets: [{ remainingFraction: null }] }] });
       return Response.json({ groups: [{ buckets: [{ remainingFraction: "25%" }] }] });
     }),
   );
   assert.ok(result.ok);
   assert.deepEqual(urls, [
     "https://daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary",
-    "https://daily-cloudcode-pa.sandbox.googleapis.com/v1internal:retrieveUserQuotaSummary",
     "https://cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary",
   ]);
   assert.equal(result.value.windows.length, 1);
@@ -226,7 +247,7 @@ test("Antigravity quota distinguishes successful empty summaries from failed end
           : Response.json({}, { status: 503 });
       }),
     );
-    assert.equal(calls, 3);
+    assert.equal(calls, 2);
     if (hadSuccess) {
       assert.ok(result.ok);
       assert.deepEqual(result.value.windows, []);
@@ -289,7 +310,19 @@ test("Antigravity onboards missing projects and does not expose provider error b
       return Response.json({ email: "a@example.test" });
     }
     if (url.endsWith(":loadCodeAssist")) {
-      return Response.json({ allowedTiers: [{ id: "paid-tier", isDefault: true }] });
+      return Response.json({
+        allowedTiers: [{ id: "paid-tier", isDefault: true }],
+        paidTier: {
+          id: "paid-tier",
+          availableCredits: [
+            {
+              creditType: "GOOGLE_ONE_AI",
+              creditAmount: "25000",
+              minimumCreditAmountForUsage: "50",
+            },
+          ],
+        },
+      });
     }
     assert.ok(url.endsWith(":onboardUser"));
     assert.equal(JSON.parse(String(init?.body)).tier_id, "paid-tier");
@@ -308,6 +341,8 @@ test("Antigravity onboards missing projects and does not expose provider error b
   const completed = await login.value.complete(callback.toString());
   assert.ok(completed.ok);
   assert.equal(completed.value.credentials.project, "onboarded-project");
+  assert.equal(completed.value.credentials.plan, "paid-tier");
+  assert.equal(completed.value.credentials.credits, true);
   const failed = await antigravity.checkAuth(
     state,
     context(() => new Response("secret-token", { status: 401 })),
@@ -343,6 +378,48 @@ test("Antigravity preserves streaming envelopes for incremental translation", as
   const result = await response.text();
   assert.ok(result.includes('"content":"hello"'));
   assert.ok(result.includes("[DONE]"));
+});
+
+test("Antigravity collects a repeated tool call once for non-streaming Chat", async () => {
+  const tool = { id: "fixture-call", name: "lookup", args: { x: 1 } };
+  const frames = [
+    { candidates: [{ content: { parts: [{ functionCall: tool }] } }] },
+    {
+      candidates: [
+        {
+          content: { parts: [{ functionCall: tool, thoughtSignature: "late-signature" }] },
+          finishReason: "STOP",
+        },
+      ],
+    },
+  ];
+  const response = await antigravity.execute(
+    new Request("https://internal/v1/chat/completions", {
+      method: "POST",
+      body: JSON.stringify({
+        model: "claude-opus-5-5",
+        messages: [{ role: "user", content: "Use lookup." }],
+      }),
+    }),
+    state,
+    context((url) => {
+      assert.ok(url.endsWith(":streamGenerateContent?alt=sse"));
+      return new Response(frames.map((frame) => `data: ${JSON.stringify(frame)}\n\n`).join(""), {
+        headers: { "content-type": "text/event-stream" },
+      });
+    }),
+  );
+  assert.equal(response.status, 200);
+  const body = await response.json();
+  assert.deepEqual(body.choices[0].message.tool_calls, [
+    {
+      id: "fixture-call",
+      type: "function",
+      function: { name: "lookup", arguments: '{"x":1}' },
+      thought_signature: "late-signature",
+    },
+  ]);
+  assert.equal(body.choices[0].finish_reason, "tool_calls");
 });
 
 test("Antigravity rechecks completed onboarding once and preserves lookup failures", async () => {
@@ -446,7 +523,7 @@ test("Antigravity quota preserves priority authorization errors across fallback 
     context(() => Response.json({}, { status: ++calls === 1 ? 403 : 503 })),
   );
   assert.ok(!result.ok);
-  assert.equal(calls, 3);
+  assert.equal(calls, 2);
   assert.equal(result.error.status, 403);
   assert.equal(result.error.code, "auth-required");
 });

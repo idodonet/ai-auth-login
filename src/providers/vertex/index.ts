@@ -4,7 +4,7 @@ import type { ProviderAdapter } from "../contract.js";
 import { executeGemini, executeInteractions } from "../../protocols/gemini.js";
 import { protocolError, translatedHeaders } from "../../protocols/openai.js";
 import { encodeSSE } from "../../protocols/sse.js";
-import { discardResponse } from "../../http.js";
+import { discardResponse, rateLimitFailure } from "../../http.js";
 import { estimateTokens } from "../../protocols/tokens.js";
 
 const tokenURI = "https://oauth2.googleapis.com/token";
@@ -161,6 +161,8 @@ export const vertex: ProviderAdapter = {
         signal: context.signal,
       });
       if (!response.ok) {
+        if (response.status === 429)
+          return rateLimitFailure(response, "Google token exchange was rate limited.");
         let invalidGrant = false;
         if (response.status === 400) {
           try {
@@ -172,13 +174,11 @@ export const vertex: ProviderAdapter = {
         }
         await discardResponse(response);
         return fail(
-          response.status === 429
-            ? "rate-limited"
-            : response.status === 401 || response.status === 403 || invalidGrant
-              ? "auth-required"
-              : "provider-error",
+          response.status === 401 || response.status === 403 || invalidGrant
+            ? "auth-required"
+            : "provider-error",
           `Google token exchange failed (${response.status}).`,
-          response.status >= 500 || response.status === 429,
+          response.status >= 500,
         );
       }
       const body = (await response.json()) as { access_token?: unknown; expires_in?: unknown };

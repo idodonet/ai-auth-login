@@ -1,4 +1,4 @@
-// Reuses CLIProxyAPI v8.0.39 (ceb045a), MIT licensed; see ../NOTICE.
+// Reuses CLIProxyAPI v8.1.2 (8522538), MIT licensed; see ../NOTICE.
 package main
 
 import (
@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"github.com/andybalholm/brotli"
+	"github.com/gofrs/flock"
 	"github.com/klauspost/compress/zstd"
 	claudeauth "github.com/router-for-me/CLIProxyAPI/v8/internal/auth/claude"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
@@ -58,6 +59,7 @@ type command struct {
 	Stream       bool           `json:"stream"`
 	Session      string         `json:"session"`
 	Fallback     bool           `json:"fallback"`
+	PollMs       int            `json:"pollMs"`
 }
 type continuity struct {
 	Identity string `json:"identity"`
@@ -154,6 +156,15 @@ func header(pairs [][2]string) http.Header {
 	}
 	return h
 }
+
+func copyRetryHeaders(target, source http.Header) {
+	for _, name := range []string{"Retry-After", "Retry-After-Ms", "X-Should-Retry"} {
+		if value := source.Get(name); value != "" {
+			target.Set(name, value)
+		}
+	}
+}
+
 func pairs(h http.Header) [][2]string {
 	var out [][2]string
 	for k, vs := range h {
@@ -183,7 +194,7 @@ func clientFor(req *http.Request) *http.Client {
 			kind = "claude-oauth"
 		}
 	}
-	if strings.HasSuffix(host, "cloudcode-pa.googleapis.com") || host == "daily-cloudcode-pa.sandbox.googleapis.com" {
+	if strings.Contains(host, "cloudcode-pa") {
 		kind = "antigravity"
 	}
 	if host == "server.codeium.com" {
@@ -219,9 +230,14 @@ func clientFor(req *http.Request) *http.Client {
 				tr.TLSClientConfig = tr.TLSClientConfig.Clone()
 			}
 			tr.TLSClientConfig.NextProtos = nil
-			tr.MaxIdleConnsPerHost = -1
+			// Match the native Antigravity client exactly (CLIProxyAPI v8.1.2
+			// cloneTransportWithHTTP11: "Native Antigravity sends no ALPN extension.
+			// With HTTP/2 disabled above, an empty NextProtos keeps the wire shape
+			// aligned while using HTTP/1.1"): HTTP/1.1, no ALPN, small keep-alive
+			// pool. GFE closes HTTP/1.1 idle connections near 210s; stay below it.
+			tr.MaxIdleConnsPerHost = 2
 			tr.DisableKeepAlives = false
-			tr.IdleConnTimeout = 0
+			tr.IdleConnTimeout = 30 * time.Second
 			c.Transport = tr
 		}
 	}
@@ -349,6 +365,15 @@ func prepareBody(c command, input io.Reader) error {
 	case "antigravity":
 		cap.host = "daily-cloudcode-pa.googleapis.com"
 		a.Attributes["base_url"] = "https://" + cap.host
+		// Deterministic capture-only fixture for v8.1.2: the executor needs no
+		// extra auth metadata beyond what the shared fixture sets. access_token
+		// with a future "expired" skips token refresh (no OAuth network call),
+		// project_id skips project discovery, DisableCooling skips the cooldown
+		// KV lookup and the credits-hint refresh, and ID "preparation" scopes
+		// the per-credential session-ID/agent-envelope cache. With no model
+		// enum snapshot in the fixture, request.labels.model_enum is omitted
+		// while requestId keeps the agent/{cascade}/{millis}/{trajectory}/{step}
+		// shape.
 		a.Metadata["project_id"] = "preparation-project"
 		a.Metadata["expired"] = time.Now().Add(time.Hour).Format(time.RFC3339)
 		opts.SourceFormat = translator.FormatInteractions
@@ -725,6 +750,20 @@ type job struct {
 	drained <-chan error
 }
 
+func holdCredentialLock(c command) error {
+	lock := flock.New(c.URL)
+	defer lock.Close()
+	poll := time.Duration(max(1, c.PollMs)) * time.Millisecond
+	if _, err := lock.TryLockContext(workerContext, poll); err != nil {
+		return err
+	}
+	if err := emit(metadata{Status: 200}, nil); err != nil {
+		return err
+	}
+	<-workerContext.Done()
+	return nil
+}
+
 func main() {
 	log.SetOutput(io.Discard)
 	var cancel context.CancelFunc
@@ -765,7 +804,9 @@ func main() {
 		c, input := job.command, job.input
 		emitted = false
 		var err error
-		if c.Operation == "codex-models" {
+		if c.Operation == "credential-lock" {
+			err = holdCredentialLock(c)
+		} else if c.Operation == "codex-models" {
 			err = codexModels(c)
 		} else if c.Operation == "prepare-claude" {
 			err = prepare(c, input)

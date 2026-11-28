@@ -1,4 +1,4 @@
-import { ProviderSession, type AuthSession, type Result } from "ai-auth-login";
+import { ProviderSession, SessionError, type AuthSession, type Result } from "ai-auth-login";
 import type {
   ChatEvent,
   ChatRequest,
@@ -94,20 +94,20 @@ export class SessionManager {
     const revision = tab.revision;
     const current = () => this.tabs.get(tab.view.id) === tab && tab.revision === revision;
     tab.view.warnings = [];
-    const checked = await tab.sdk.checkAuth();
-    if (!current()) {
+    try {
+      const checked = await tab.sdk.checkAuth();
+      if (!current()) return;
+      tab.view.auth = checked;
+      if (!checked.valid) return;
+    } catch (error) {
+      if (current()) {
+        tab.view.auth = { valid: false, reason: "reauth-required" };
+        const message = error instanceof SessionError ? error.message : "Could not check login.";
+        tab.view.warnings.push(`Authentication: ${message}`);
+      }
       return;
     }
-    if (!checked.ok) {
-      tab.view.auth = { valid: false, reason: "reauth-required" };
-      tab.view.warnings.push(`Authentication: ${checked.error.message}`);
-      return;
-    }
-    tab.view.auth = checked.value;
-    if (!checked.value.valid) {
-      return;
-    }
-    const [account, quota, models] = await Promise.all([
+    const [account, quota, models] = await Promise.allSettled([
       tab.sdk.getAccount(),
       tab.sdk.getQuota(),
       tab.sdk.listModels(),
@@ -115,37 +115,42 @@ export class SessionManager {
     if (!current()) {
       return;
     }
-    if (account.ok) {
+    if (account.status === "fulfilled") {
       tab.view.account = account.value;
-    } else {
-      tab.view.warnings.push(`Account: ${account.error.message}`);
     }
-    if (quota.ok) {
+    if (quota.status === "fulfilled") {
       tab.view.quota = quota.value;
-    } else {
-      tab.view.warnings.push(`Quota: ${quota.error.message}`);
     }
-    if (models.ok) {
+    if (models.status === "fulfilled") {
       tab.view.models = models.value;
-    } else {
-      tab.view.warnings.push(`Models: ${models.error.message}`);
+    }
+    for (const [label, result] of [
+      ["Account", account],
+      ["Quota", quota],
+      ["Models", models],
+    ] as const) {
+      if (result.status === "rejected") {
+        const message =
+          result.reason instanceof SessionError ? result.reason.message : "Request failed.";
+        tab.view.warnings.push(`${label}: ${message}`);
+      }
     }
   }
 
   async action(id: string, action: TabAction): Promise<Result<SessionView>> {
     let tab = this.tabs.get(id);
+    let previous: Tab | undefined;
     if (action.type === "restore") {
       if (tab && (action.state === undefined || tab.sdk.exportState() === action.state)) {
         return ok(this.publish(tab));
       }
-      if (tab) {
-        tab.revision++;
-        this.tabs.delete(id);
-        tab.chat?.abort();
-        tab.login?.cancel();
-        await tab.sdk.close();
-      }
+      previous = tab;
       tab = this.create(id, action.state);
+      if (previous) {
+        previous.revision++;
+        previous.chat?.abort();
+        previous.login?.cancel();
+      }
     } else if (!tab) {
       tab = this.create(id);
     }
@@ -178,21 +183,21 @@ export class SessionManager {
       return failure("Another session operation is in progress.");
     }
     const revision = ++tab.revision;
+    const current = () => revision === tab.revision && this.tabs.get(id) === tab;
     tab.busy = true;
     try {
-      let result: Result<unknown> = ok(undefined);
+      if (previous) await previous.sdk.close();
       if (action.type === "begin-auth") {
         tab.login?.cancel();
         tab.login = null;
         const started = await tab.sdk.beginAuth(action.provider, {
           method: action.method,
         });
-        if (started.ok && revision === tab.revision) {
-          tab.login = started.value;
-        } else if (started.ok) {
-          started.value.cancel();
+        if (revision === tab.revision) {
+          tab.login = started;
+        } else {
+          started.cancel();
         }
-        result = started;
       } else if (action.type === "complete-auth" || action.type === "wait-auth") {
         const login = tab.login;
         if (
@@ -201,31 +206,26 @@ export class SessionManager {
         ) {
           return failure("Start the matching login first.");
         }
-        result =
-          login.kind === "callback" && action.type === "complete-auth"
-            ? await login.complete(action.callbackURL)
-            : login.kind === "device"
-              ? await login.wait()
-              : failure("Invalid login method.");
-        if (result.ok && tab.login === login) {
+        if (login.kind === "callback" && action.type === "complete-auth")
+          await login.complete(action.callbackURL);
+        else if (login.kind === "device") await login.wait();
+        if (tab.login === login) {
           tab.login = null;
         }
       } else if (action.type === "connect") {
         tab.chat?.abort();
-        result = await tab.sdk.connect(action.provider, action.credentials);
+        await tab.sdk.connect(action.provider, action.credentials);
       }
-      if (!result.ok) {
-        this.publish(tab);
-        return result;
-      }
-      if (revision !== tab.revision || this.tabs.get(id) !== tab) {
-        return failure("Session operation was cancelled.");
-      }
-      if (action.type !== "begin-auth") {
+      if (action.type !== "begin-auth" && current()) {
         await this.refresh(tab);
       }
-      return ok(this.publish(tab));
-    } catch {
+      return current() ? ok(this.publish(tab)) : failure("Session operation was cancelled.");
+    } catch (error) {
+      this.publish(tab);
+      if (error instanceof SessionError) {
+        const { code, message, retryable, status, retryAfterSeconds } = error;
+        return { ok: false, error: { code, message, retryable, status, retryAfterSeconds } };
+      }
       return failure("Session operation failed.");
     } finally {
       tab.busy = false;
@@ -254,16 +254,12 @@ export class SessionManager {
     tab.chat = controller;
     const combined = AbortSignal.any([signal, controller.signal]);
     try {
-      const created = await tab.sdk.createSDK({
+      const sdk = await tab.sdk.createSDK({
         maxRetries: 0,
         timeout: 120_000,
       });
-      if (!created.ok) {
-        await emit({ type: "error", message: created.error.message });
-        return;
-      }
       combined.throwIfAborted();
-      const stream = await created.value.chat.completions.create(
+      const stream = await sdk.chat.completions.create(
         { model: request.model, messages: request.messages, stream: true },
         { signal: combined },
       );
@@ -278,12 +274,32 @@ export class SessionManager {
       if (!combined.aborted) {
         const status =
           typeof error === "object" && error !== null && "status" in error ? error.status : null;
+        const headers =
+          error instanceof Error && "headers" in error && error.headers instanceof Headers
+            ? error.headers
+            : undefined;
+        const retryAfterMs = headers?.get("retry-after-ms");
+        const retryAfter =
+          error instanceof SessionError ? error.retryAfterSeconds : headers?.get("retry-after");
+        const decimal = /^(?:\d+(?:\.\d*)?|\.\d+)$/;
+        const wait =
+          retryAfterMs && decimal.test(retryAfterMs)
+            ? Math.ceil(Number(retryAfterMs) / 1000)
+            : typeof retryAfter === "number" || (retryAfter && decimal.test(retryAfter))
+              ? Math.ceil(Number(retryAfter))
+              : typeof retryAfter === "string"
+                ? Math.ceil((Date.parse(retryAfter) - Date.now()) / 1000)
+                : NaN;
         const message =
           status === 429
-            ? "Provider rate limit reached. Wait before retrying."
+            ? Number.isSafeInteger(wait) && wait > 0
+              ? `Provider rate limit reached. Retry after ${wait} seconds.`
+              : "Provider rate limit reached. Wait before retrying."
             : status === 401 || status === 403
               ? "Provider rejected this login or model access. Refresh or sign in again."
-              : "Provider request failed. Check the login, model, and upstream connection.";
+              : error instanceof SessionError
+                ? error.message
+                : "Provider request failed. Check the login, model, and upstream connection.";
         await emit({ type: "error", message });
       }
     } finally {

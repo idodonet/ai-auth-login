@@ -45,8 +45,7 @@ test("Kimi providers refresh a rejected unexpired token and retry SDK requests",
     });
     try {
       const sdk = await session.createSDK({ maxRetries: 0 });
-      assert.ok(sdk.ok);
-      const result = await sdk.value.chat.completions.create({
+      const result = await sdk.chat.completions.create({
         model: "kimi-k3",
         messages: [{ role: "user", content: "hello" }],
       });

@@ -4,6 +4,7 @@ import { once } from "node:events";
 import { createServer } from "node:http";
 import { WebSocketServer } from "ws";
 import { ProviderSession } from "../src/session.js";
+import { SessionError } from "../src/errors.js";
 import { encodeState } from "../src/state.js";
 import { getProvider } from "../src/providers/registry.js";
 import type { Provider } from "../src/types.js";
@@ -96,17 +97,15 @@ test("public countTokens routes all HTTP providers to counting and never generat
     });
     try {
       const result = await session.countTokens(chat);
-      assert.ok(result.ok, provider + ": " + JSON.stringify(result));
       const estimated = ["codex", "xai", "meta", "devin", "openai-compatibility"].includes(
         provider,
       );
-      assert.equal(result.value.estimated, estimated, provider);
+      assert.equal(result.estimated, estimated, provider);
       assert.equal(calls, estimated ? 0 : 1, provider);
       assert.equal(session.getStats().requestsSent, 0);
-      if (!estimated) assert.equal(result.value.inputTokens, 12);
+      if (!estimated) assert.equal(result.inputTokens, 12);
       const responseCount = await session.countTokens({ model: "m", input: "hello" });
-      assert.ok(responseCount.ok);
-      assert.deepEqual(responseCount.value, result.value);
+      assert.deepEqual(responseCount, result);
     } finally {
       await session.close();
     }
@@ -438,14 +437,13 @@ test("public Responses socket authenticates, exchanges events, and closes on ses
   });
   try {
     const result = await session.openResponsesSocket();
-    assert.ok(result.ok);
-    const message = once(result.value, "message");
-    result.value.send(JSON.stringify({ type: "response.create", model: "m", input: "hello" }));
+    const message = once(result, "message");
+    result.send(JSON.stringify({ type: "response.create", model: "m", input: "hello" }));
     assert.equal(JSON.parse((await message)[0].toString()).response.id, "r");
-    const closed = once(result.value, "close");
+    const closed = once(result, "close");
     await session.close();
     await closed;
-    assert.equal((await session.openResponsesSocket()).ok, false);
+    await assert.rejects(session.openResponsesSocket());
   } finally {
     await session.close();
     for (const socket of sockets.clients) socket.terminate();
@@ -469,12 +467,11 @@ test("native Gemini and Interactions APIs are reachable through the managed SDK"
     });
     try {
       const created = await session.createSDK();
-      assert.ok(created.ok);
       const path =
         provider === "gemini"
           ? "/../v1beta/models/gemini-test:generateContent"
           : "/../v1beta/interactions";
-      const result = await created.value.post(path, {
+      const result = await created.post(path, {
         body: { model: "gemini-test", custom_native_field: "preserved", contents: [] },
       });
       assert.deepEqual(result, { native: true });
@@ -489,16 +486,16 @@ test("token counts reject malformed input, preserve rate-limit failures, and val
     state: encodeState(state("gemini")),
     fetch: async () => Response.json({ totalTokens: -1 }),
   });
-  assert.equal((await session.countTokens(chat)).ok, false);
+  await assert.rejects(session.countTokens(chat));
   await session.close();
   const limited = new ProviderSession({
     state: encodeState(state("claude")),
     fetch: async () => new Response("private details", { status: 429 }),
   });
-  const result = await limited.countTokens(chat);
-  assert.ok(!result.ok);
-  assert.equal(result.error.code, "rate-limited");
-  assert.equal(result.error.retryable, true);
+  await assert.rejects(limited.countTokens(chat), (error: unknown) => {
+    const sessionError = error as SessionError;
+    return sessionError.code === "rate-limited" && sessionError.retryable === true;
+  });
   await limited.close();
   for (const execute of [executeGemini, executeAnthropic]) {
     assert.equal(
@@ -596,8 +593,11 @@ test("compaction triggers stream a completed capsule and reject incomplete summa
 });
 
 test("Responses sockets fail safely on rejected upgrades and caller cancellation", async () => {
+  let status = 401;
+  let attempts = 0;
   const server = createServer((_req, response) => {
-    response.writeHead(401);
+    attempts++;
+    response.writeHead(status, status === 429 ? { "retry-after-ms": "77000" } : {});
     response.end("private error");
   });
   server.listen(0, "127.0.0.1");
@@ -611,13 +611,22 @@ test("Responses sockets fail safely on rejected upgrades and caller cancellation
     }),
   });
   try {
-    const denied = await session.openResponsesSocket();
-    assert.ok(!denied.ok);
-    assert.equal(denied.error.code, "auth-required");
-    assert.ok(!denied.error.message.includes("private"));
-    const cancelled = await session.openResponsesSocket({ signal: AbortSignal.abort() });
-    assert.ok(!cancelled.ok);
-    assert.equal(cancelled.error.code, "cancelled");
+    await assert.rejects(session.openResponsesSocket(), (error: unknown) => {
+      const sessionError = error as SessionError;
+      return sessionError.code === "auth-required" && !sessionError.message.includes("private");
+    });
+    status = 429;
+    await assert.rejects(session.openResponsesSocket(), {
+      code: "rate-limited",
+      status: 429,
+      retryable: true,
+      retryAfterSeconds: 77,
+    });
+    assert.equal(attempts, 2);
+    await assert.rejects(
+      session.openResponsesSocket({ signal: AbortSignal.abort() }),
+      (error: unknown) => (error as SessionError).code === "cancelled",
+    );
   } finally {
     await session.close();
     await new Promise<void>((resolve) => server.close(() => resolve()));

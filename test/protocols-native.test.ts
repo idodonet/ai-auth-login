@@ -190,6 +190,62 @@ test("Gemini streams wrapped candidate tool calls with terminal reason", async (
   assert.equal(events[0].choices[0].delta.tool_calls[0].index, 0);
   assert.equal(events[1].choices[0].finish_reason, "tool_calls");
 });
+test("Gemini emits a repeated tool call once and preserves its late signature", async () => {
+  const tool = { id: "call-1", name: "lookup", args: { x: 1 } };
+  const frame = (...parts: unknown[]) => ({ candidates: [{ index: 0, content: { parts } }] });
+  const response = await executeGemini(
+    request({ model: "g", messages: [], stream: true }),
+    async () =>
+      splitStream([
+        frame({ functionCall: tool }),
+        frame({ functionCall: tool, thoughtSignature: "late-signature" }),
+        frame({ functionCall: tool, thoughtSignature: "late-signature" }),
+        frame({ functionCall: { ...tool, id: "call-2" } }),
+        frame({ functionCall: { name: "status" } }, { functionCall: { name: "status" } }),
+        { candidates: [{ index: 0, finishReason: "STOP" }] },
+      ]),
+  );
+  const calls = [];
+  for await (const event of parseSSE(response.body!)) {
+    if (event.data !== "[DONE]")
+      calls.push(...(JSON.parse(event.data).choices[0].delta.tool_calls ?? []));
+  }
+  assert.deepEqual(
+    calls.map((call) => call.index),
+    [0, 0, 1, 2, 3],
+  );
+  assert.deepEqual(calls[1], { index: 0, thought_signature: "late-signature" });
+  assert.equal(calls[2].id, "call-2");
+  assert.notEqual(calls[3].id, calls[4].id);
+  assert.equal(calls[3].function.arguments, "{}");
+});
+test("Gemini native countTokens validates successes and preserves their response", async () => {
+  const countRequest = () => request({ contents: [] }, "models/g:countTokens");
+  for (const body of [
+    "",
+    "<html>error</html>",
+    "null",
+    "{}",
+    '{"totalTokens":"4"}',
+    '{"totalTokens":-1}',
+    '{"totalTokens":1.5}',
+  ]) {
+    const response = await executeGemini(countRequest(), async () => new Response(body));
+    assert.equal(response.status, 502, body);
+  }
+  for (const value of [{ totalTokens: 0 }, { response: { totalTokens: 21, extra: true } }]) {
+    const upstream = Response.json(value, { headers: { "x-fixture": "kept" } });
+    const response = await executeGemini(countRequest(), async (_body, _signal, action) => {
+      assert.equal(action, "count");
+      return upstream;
+    });
+    assert.equal(response.status, 200);
+    assert.equal(response.headers.get("x-fixture"), "kept");
+    assert.deepEqual(await response.json(), value);
+  }
+  const limited = Response.json({ error: "rate limited" }, { status: 429 });
+  assert.equal(await executeGemini(countRequest(), async () => limited), limited);
+});
 test("Interactions uses native input steps and translates streaming arguments", async () => {
   const response = await executeInteractions(
     request({ model: "g", messages: [{ role: "user", content: "hello" }], stream: true }),

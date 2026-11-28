@@ -9,6 +9,7 @@ import type { ProviderAdapter, CredentialState, ProviderContext, JsonValue } fro
 import type { Result, QuotaWindow, QuotaBalance, Model } from "../../types.js";
 import { number, timestamp, window, record, percent, quota, quotaJSON } from "../quota.js";
 import { ok, fail } from "../../result.js";
+import { rateLimitFailure } from "../../http.js";
 import { protocolError } from "../../protocols/openai.js";
 
 const clientVersion = "0.163.0";
@@ -97,6 +98,8 @@ async function token(
       signal: context.signal,
     });
     if (!response.ok) {
+      if (response.status === 429)
+        return rateLimitFailure(response, "Codex token exchange was rate limited.");
       await response.body?.cancel().catch(() => {});
       return fail(
         response.status === 400 || response.status === 401 ? "auth-required" : "provider-error",
@@ -135,15 +138,13 @@ async function read(
   try {
     const response = await context.fetch(url, { headers: headers(state), signal: context.signal });
     if (!response.ok) {
+      if (response.status === 429)
+        return rateLimitFailure(response, "Codex request was rate limited.");
       await response.body?.cancel().catch(() => {});
       return fail(
-        response.status === 401 || response.status === 403
-          ? "auth-required"
-          : response.status === 429
-            ? "rate-limited"
-            : "provider-error",
+        response.status === 401 || response.status === 403 ? "auth-required" : "provider-error",
         `Codex request failed (${response.status})`,
-        response.status === 429 || response.status >= 500,
+        response.status >= 500,
       );
     }
     return ok(await response.json());

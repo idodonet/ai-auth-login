@@ -139,17 +139,16 @@ test("subscription quota adapters return provider data through public sessions w
     });
     try {
       const result = await session.getQuota();
-      assert.ok(result.ok, adapter.descriptor.id);
-      assert.equal(result.value.supported, true);
-      assert.equal(result.value.windows[0].remainingPercent, 80);
-      assert.equal(result.value.windows[0].resetsAt, reset);
-      if (adapter !== xai) assert.equal(result.value.windows[0].durationSeconds, 18000);
+      assert.equal(result.supported, true);
+      assert.equal(result.windows[0].remainingPercent, 80);
+      assert.equal(result.windows[0].resetsAt, reset);
+      if (adapter !== xai) assert.equal(result.windows[0].durationSeconds, 18000);
       assert.equal(session.getStats().requestsSent, 0);
       assert.equal(session.getStats().requestsFailed, 0);
       assert.ok(!JSON.stringify(result).includes("must-not-leak"));
       assert.equal(adapter.descriptor.quota, true);
       assert.equal(urls.length, adapter === xai ? 2 : 1);
-      if (adapter === antigravity) assert.equal(result.value.windows.length, 2);
+      if (adapter === antigravity) assert.equal(result.windows.length, 2);
     } finally {
       await session.close();
     }
@@ -217,16 +216,25 @@ test("quota distinguishes unsupported credential types from supported but unknow
   }
 });
 
-test("Antigravity quota falls back to its fixed production endpoint", async () => {
+test("Antigravity quota falls back to its fixed production endpoint (never the sandbox host)", async () => {
   const urls: string[] = [];
   const result = await antigravity.getQuota(
     state(antigravity),
     context(async (input) => {
       urls.push(String(input));
-      return urls.length < 3 ? new Response("", { status: 404 }) : Response.json({ groups: [] });
+      return urls.length < 2 ? new Response("", { status: 404 }) : Response.json({ groups: [] });
     }),
   );
   assert.ok(result.ok);
   assert.equal(result.value.supported, true);
-  assert.equal(urls[2], "https://cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary");
+  assert.equal(urls.length, 2);
+  assert.equal(
+    urls[0],
+    "https://daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary",
+  );
+  assert.equal(urls[1], "https://cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary");
+  assert.ok(
+    urls.every((url) => !url.includes("sandbox")),
+    `sandbox host probed: ${urls}`,
+  );
 });

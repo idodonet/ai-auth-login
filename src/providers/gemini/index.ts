@@ -1,5 +1,5 @@
 import { ok, fail } from "../../result.js";
-import { discardResponse } from "../../http.js";
+import { discardResponse, rateLimitFailure } from "../../http.js";
 import type { ProviderAdapter, CredentialState, ProviderContext } from "../contract.js";
 import type { ConnectCredentials, Model } from "../../types.js";
 import { geminiCountBody, executeGemini, executeInteractions } from "../../protocols/gemini.js";
@@ -147,15 +147,13 @@ async function discover(state: CredentialState, context: ProviderContext) {
         signal: context.signal,
       });
       if (!response.ok) {
+        if (response.status === 429)
+          return rateLimitFailure(response, "Gemini model discovery was rate limited.");
         await discardResponse(response);
         return fail(
-          response.status === 401 || response.status === 403
-            ? "auth-required"
-            : response.status === 429
-              ? "rate-limited"
-              : "provider-error",
+          response.status === 401 || response.status === 403 ? "auth-required" : "provider-error",
           `Gemini model discovery failed (${response.status}).`,
-          response.status >= 500 || response.status === 429,
+          response.status >= 500,
         );
       }
       const body = (await response.json()) as {

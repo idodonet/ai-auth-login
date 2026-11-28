@@ -52,8 +52,7 @@ for (const api of ["chat", "responses"] as const) {
     });
     try {
       const ready = await session.createSDK({ timeout: 5000, maxRetries: 0, streamRetries: 1 });
-      assert.ok(ready.ok);
-      const sdk = ready.value;
+      const sdk = ready;
       if (api === "chat") {
         let answer = "";
         for await (const chunk of await sdk.chat.completions.create({

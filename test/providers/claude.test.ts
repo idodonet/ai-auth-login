@@ -21,8 +21,8 @@ test("Claude revoked refresh reports public reauthentication status", async () =
   });
   try {
     assert.deepEqual(await session.checkAuth(), {
-      ok: true,
-      value: { valid: false, reason: "reauth-required" },
+      valid: false,
+      reason: "reauth-required",
     });
     const invalidRequest = await claude.checkAuth(
       oauth,

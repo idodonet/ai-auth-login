@@ -1,4 +1,6 @@
 import { setTimeout } from "node:timers/promises";
+import { APIError, RateLimitError } from "openai";
+import { discardResponse, hasBackpressure } from "./http.js";
 import { parseSSE, encodeSSE, streamSSE } from "./protocols/sse.js";
 import type { JSONBody } from "./protocols/openai.js";
 import { ResponsesRecovery } from "./protocols/responses-recovery.js";
@@ -140,13 +142,30 @@ export async function recoverStream(
             makeRequest(responses ? { ...input, input: continuation } : { ...input, messages }),
           );
           if (!response.ok) {
-            let error: unknown;
+            if (hasBackpressure(response) || response.headers.get("x-should-retry") === "false") {
+              void discardResponse(response);
+              if (response.status === 429)
+                throw new RateLimitError(
+                  429,
+                  undefined,
+                  "Stream continuation was rate limited.",
+                  response.headers,
+                );
+              throw new APIError(
+                response.status,
+                undefined,
+                "Stream continuation was rejected.",
+                response.headers,
+              );
+            }
+            let error: object | undefined;
             try {
-              error = ((await response.json()) as JSONBody).error;
+              const value: unknown = ((await response.json()) as JSONBody).error;
+              if (value && typeof value === "object") error = value;
             } catch {
               error = undefined;
             }
-            if ([408, 409, 429].includes(response.status) || response.status >= 500) {
+            if ([408, 409].includes(response.status) || response.status >= 500) {
               throw new Error("Provider stream ended before completion");
             }
             yield encodeSSE(undefined, {
@@ -217,7 +236,13 @@ export async function recoverStream(
           if (!responses) yield encodeSSE(undefined, "[DONE]");
           return;
         }
-        if (unsafe || attempt >= retries || !interrupted(error)) throw error;
+        if (
+          (attempt > 0 && error instanceof APIError) ||
+          unsafe ||
+          attempt >= retries ||
+          !interrupted(error)
+        )
+          throw error;
       }
       if (timeline) for (const event of timeline.continue()) yield encodeSSE(event.type, event);
       await setTimeout(Math.min(1000 * 2 ** attempt, 8000), undefined, { signal });

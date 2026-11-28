@@ -106,19 +106,16 @@ test("SDK inference does not repeat model validation after creation", async () =
       apiKey: "fixture-key",
       baseURL: "https://upstream.test/v1",
     });
-    assert.ok(connected.ok);
     const sdk = await session.createSDK({ maxRetries: 0 });
-    assert.ok(sdk.ok);
     assert.equal(modelCalls, 1);
-    const completion = await sdk.value.chat.completions.create({
+    const completion = await sdk.chat.completions.create({
       model: "fixture-model",
       messages: [{ role: "user", content: "hi" }],
     });
     assert.equal(completion.choices[0]?.message.content, "hello");
     assert.equal(modelCalls, 1);
     assert.equal(inferenceCalls, 1);
-    const validated = await session.checkAuth();
-    assert.equal(validated.ok, false);
+    await assert.rejects(session.checkAuth());
     assert.equal(modelCalls, 2);
   } finally {
     await session.close();

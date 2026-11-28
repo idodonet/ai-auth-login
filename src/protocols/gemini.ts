@@ -1,4 +1,5 @@
 import { executeResponses } from "./responses.js";
+import { discardResponse } from "../http.js";
 import { requestBody, translatedHeaders } from "./openai.js";
 import { parseSSE, encodeSSE } from "./sse.js";
 import { checkOptions, imageSource, unsupported, streamResponse } from "./anthropic.js";
@@ -385,6 +386,7 @@ interface GeminiMessageState {
   signatureClosed?: boolean;
   segmentHasText?: boolean;
   seenSignatures?: Set<string>;
+  callsByID?: Map<string, Wire>;
   pendingSignature?: { signature: string; kind?: "text" | "thought" };
   nextToolIndex: number;
 }
@@ -438,20 +440,36 @@ function message(
       }
     }
     if (part.functionCall) {
+      const { id, name, args } = part.functionCall;
+      const argumentsJSON = JSON.stringify(args ?? {});
+      const callsByID = typeof id === "string" && id ? (state.callsByID ??= new Map()) : undefined;
+      const previous = callsByID?.get(id);
+      state.lastKind = "tool";
+      state.segmentHasText = false;
+      if (
+        previous &&
+        previous.function.name === name &&
+        previous.function.arguments === argumentsJSON
+      ) {
+        state.lastCall = previous;
+        if (part.thoughtSignature && !previous.thought_signature) {
+          previous.thought_signature = part.thoughtSignature;
+          seen.add(part.thoughtSignature);
+          if (!calls.includes(previous))
+            calls.push({ index: previous.index, thought_signature: part.thoughtSignature });
+        }
+        continue;
+      }
       const call = {
         ...(streaming ? { index: state.nextToolIndex++ } : {}),
-        id: part.functionCall.id ?? "call_" + crypto.randomUUID(),
+        id: id ?? "call_" + crypto.randomUUID(),
         type: "function",
-        function: {
-          name: part.functionCall.name,
-          arguments: JSON.stringify(part.functionCall.args ?? {}),
-        },
+        function: { name, arguments: argumentsJSON },
         ...(part.thoughtSignature ? { thought_signature: part.thoughtSignature } : {}),
       };
       calls.push(call);
-      state.lastKind = "tool";
+      callsByID?.set(id, call);
       state.lastCall = call;
-      state.segmentHasText = false;
       if (part.thoughtSignature) seen.add(part.thoughtSignature);
       continue;
     }
@@ -599,7 +617,20 @@ async function convert(
       return Response.json({ error: value.error }, { status: 502 });
     }
     const candidates = value.candidates ?? [];
+    if (Array.isArray(candidates) && !candidates.length && value.promptFeedback?.blockReason) {
+      return Response.json(
+        {
+          error: {
+            message: `Gemini blocked prompt: ${value.promptFeedback.blockReason}`,
+            code: "content_filter",
+          },
+        },
+        { status: 400 },
+      );
+    }
     if (
+      !Array.isArray(candidates) ||
+      !candidates.length ||
       !candidates.every((candidate: unknown) => {
         if (!candidate || typeof candidate !== "object" || Array.isArray(candidate)) return false;
         const content = (candidate as Wire).content;
@@ -621,17 +652,6 @@ async function convert(
         { error: { message: "Gemini returned invalid candidates" } },
         { status: 502 },
       );
-    if (!candidates.length && value.promptFeedback?.blockReason) {
-      return Response.json(
-        {
-          error: {
-            message: `Gemini blocked prompt: ${value.promptFeedback.blockReason}`,
-            code: "content_filter",
-          },
-        },
-        { status: 400 },
-      );
-    }
     return Response.json(
       {
         id: value.responseId ?? "chatcmpl-" + crypto.randomUUID(),
@@ -748,6 +768,17 @@ async function convert(
   }
   return streamResponse(events(), response, () => cancellation.abort());
 }
+
+async function tokenCount(response: Response): Promise<number | undefined> {
+  try {
+    const value = (await response.json()) as Wire | null;
+    const tokens: unknown = (value?.response ?? value)?.totalTokens;
+    if (typeof tokens === "number" && Number.isSafeInteger(tokens) && tokens >= 0) return tokens;
+  } catch {
+    // A successful upstream status can still carry an empty or malformed body.
+  }
+}
+
 export async function executeGemini(
   request: Request,
   sendNative: SendNative,
@@ -789,6 +820,12 @@ export async function executeGemini(
       request.signal,
       native[2] === "countTokens" ? "count" : undefined,
     );
+    if (native[2] === "countTokens" && response.ok) {
+      if ((await tokenCount(response.clone())) === undefined) {
+        void discardResponse(response);
+        return unsupported("Invalid upstream token count", 502);
+      }
+    }
     return native[2] === "streamGenerateContent"
       ? nativeStream(
           response,
@@ -812,17 +849,12 @@ export async function executeGemini(
         ? await sendChat(body, request.signal, "count")
         : await sendNative(translated, request.signal, "count");
     if (!response.ok) return response;
-    try {
-      const value = (await response.json()) as Wire;
-      const tokens = (value.response ?? value).totalTokens;
-      if (!Number.isSafeInteger(tokens) || tokens < 0) throw new Error("Invalid count");
-      return Response.json(
-        { input_tokens: tokens, estimated: false },
-        { headers: translatedHeaders(response) },
-      );
-    } catch {
-      return unsupported("Invalid upstream token count", 502);
-    }
+    const tokens = await tokenCount(response);
+    if (tokens === undefined) return unsupported("Invalid upstream token count", 502);
+    return Response.json(
+      { input_tokens: tokens, estimated: false },
+      { headers: translatedHeaders(response) },
+    );
   }
   return convert(body, sendNative, request.signal, sendChat, preserveToolIDs);
 }

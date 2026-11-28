@@ -2,11 +2,27 @@ import type { ProviderError, SessionStats } from "./types.js";
 
 export function errorResponse(
   error: ProviderError,
-  status = error.code === "auth-required" ? 401 : error.code === "unsupported" ? 400 : 503,
+  status = error.code === "auth-required"
+    ? 401
+    : error.code === "unsupported"
+      ? 400
+      : error.code === "rate-limited"
+        ? 429
+        : 503,
 ): Response {
   return Response.json(
     { error: { message: error.message, type: error.code, code: error.code, param: null } },
-    { status },
+    {
+      status,
+      headers: {
+        ...(error.retryAfterSeconds === undefined
+          ? {}
+          : { "retry-after": String(error.retryAfterSeconds) }),
+        ...(status === 429 || error.retryAfterSeconds !== undefined
+          ? { "x-should-retry": "false" }
+          : {}),
+      },
+    },
   );
 }
 

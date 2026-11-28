@@ -370,7 +370,7 @@ test("AI Studio public token count uses the browser countTokens route without ge
   const { ProviderSession } = await import("../../src/session.js");
   const session = new ProviderSession();
   try {
-    assert.ok((await session.connect("aistudio", { kind: "relay" })).ok);
+    await session.connect("aistudio", { kind: "relay" });
     const connection = session.getConnection()!;
     const browser = await connectBrowser(connection.url, connection.token);
     browser.on("message", (raw) => {
@@ -397,8 +397,7 @@ test("AI Studio public token count uses the browser countTokens route without ge
         { role: "user", content: "hello" },
       ],
     });
-    assert.ok(result.ok);
-    assert.deepEqual(result.value, { inputTokens: 8, estimated: false });
+    assert.deepEqual(result, { inputTokens: 8, estimated: false });
     assert.equal(session.getStats().requestsSent, 0);
   } finally {
     await session.close();
@@ -410,7 +409,7 @@ test("AI Studio SDK automatically recovers an interrupted browser stream", async
   const session = new ProviderSession();
   let generations = 0;
   try {
-    assert.ok((await session.connect("aistudio", { kind: "relay" })).ok);
+    await session.connect("aistudio", { kind: "relay" });
     const connection = session.getConnection()!;
     const browser = await connectBrowser(connection.url, connection.token);
     browser.on("message", (raw) => {
@@ -442,9 +441,8 @@ test("AI Studio SDK automatically recovers an interrupted browser stream", async
       );
     });
     const created = await session.createSDK();
-    assert.ok(created.ok);
     let text = "";
-    for await (const part of await created.value.chat.completions.create({
+    for await (const part of await created.chat.completions.create({
       model: "gemini-test",
       messages: [{ role: "user", content: "Translate" }],
       stream: true,

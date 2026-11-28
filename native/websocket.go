@@ -1,6 +1,6 @@
 package main
 
-// Default dialer policy follows CLIProxyAPI ceb045a's
+// Default dialer policy follows CLIProxyAPI 8522538's
 // codex_websockets_connection.go and xai_websockets_executor.go.
 import (
 	"context"
@@ -53,6 +53,7 @@ func bridgeWebsocket(c command, input io.Reader) error {
 			if res != nil {
 				defer res.Body.Close()
 				w.Header().Set("Connection", "close")
+				copyRetryHeaders(w.Header(), res.Header)
 				http.Error(w, "Responses WebSocket upgrade rejected.", res.StatusCode)
 			} else {
 				local.Close()

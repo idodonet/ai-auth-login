@@ -329,6 +329,7 @@ export class NativeTransport {
   ): Promise<{ response: Response; metadata: Metadata }> {
     const operation = (command as { operation?: string }).operation;
     const dedicated =
+      operation === "credential-lock" ||
       operation === "websocket" ||
       operation === "translate-antigravity-interactions" ||
       operation === "translate-responses";
@@ -427,6 +428,20 @@ export class NativeTransport {
         throw new NativeProtocolError(error.message, error.status);
       throw error;
     }
+  }
+  async acquireCredentialLock(
+    path: string,
+    pollMs: number,
+    signal: AbortSignal,
+    onExit: () => void,
+  ) {
+    // The dedicated worker holds the OS lock until its stdin closes or it exits.
+    // Leave its response unread and let the lease's abort signal retire the worker.
+    await this.exchange(
+      { operation: "credential-lock", url: path, pollMs },
+      new Request("https://native.invalid/credential-lock", { signal }),
+      onExit,
+    );
   }
   readonly fetch: typeof globalThis.fetch = async (input, init) => {
     const headers = new Headers(

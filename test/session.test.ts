@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { ProviderSession } from "../src/session.js";
+import { NativeTransport } from "../src/native.js";
 import { decodeState, encodeState } from "../src/state.js";
 import type { CredentialState } from "../src/providers/contract.js";
 
@@ -23,7 +24,7 @@ test("restored state is validated; close preserves it and removes listeners", as
   );
   const session = new ProviderSession({ state: encodeState(state()), fetch: authFetch });
   assert.equal(session.provider, "codex");
-  assert.deepEqual(await session.checkAuth(), { ok: true, value: { valid: true } });
+  assert.deepEqual(await session.checkAuth(), { valid: true });
   const saved = session.exportState();
   let events = 0;
   session.onStateChange(() => events++);
@@ -31,9 +32,13 @@ test("restored state is validated; close preserves it and removes listeners", as
   await session.close();
   assert.equal(session.exportState(), saved);
   assert.equal(events, 0);
-  assert.deepEqual(await session.checkAuth(), {
-    ok: false,
-    error: { code: "closed", message: "Session is closed.", retryable: false },
+  await assert.rejects(session.checkAuth(), (error: unknown) => {
+    const sessionError = error as { code?: string; message?: string; retryable?: boolean };
+    return (
+      sessionError.code === "closed" &&
+      sessionError.message === "Session is closed." &&
+      sessionError.retryable === false
+    );
   });
 });
 
@@ -64,8 +69,8 @@ test("single-flight refresh emits once and old refresh cannot restore logged-out
     const second = session.checkAuth();
     assert.equal(calls, 1);
     resolve(Response.json({ access_token: "new", expires_in: 3600 }));
-    assert.equal((await first).ok, true);
-    assert.equal((await second).ok, true);
+    await first;
+    await second;
     assert.equal(events, 1);
     assert.equal(JSON.parse(session.exportState()!).credentials.access_token, "new");
     await session.close();
@@ -73,7 +78,7 @@ test("single-flight refresh emits once and old refresh cannot restore logged-out
     const pending = late.checkAuth();
     await late.logout();
     resolve(Response.json({ access_token: "too-late", expires_in: 3600 }));
-    assert.equal((await pending).ok, false);
+    await assert.rejects(pending);
     assert.equal(late.exportState(), null);
     await late.close();
   } finally {
@@ -100,17 +105,13 @@ test("SDK models use adapter discovery; supplied fetch, auth ownership and SDK g
     maxRetries: 0,
     defaultHeaders: { authorization: "Bearer override" },
   });
-  assert.equal(made.ok, true);
-  if (!made.ok) {
-    return;
-  }
   const beforeModels = requests.length;
-  const models = await made.value.models.list();
+  const models = await made.models.list();
   assert.ok(models.data.some((model) => model.id === "gpt-6.1-sol"));
   assert.ok(models.data.some((model) => model.id === "gpt-image-2"));
   assert.equal(requests.length, beforeModels);
   assert.equal(session.getStats().requestsSent, 0);
-  await made.value.responses.create(
+  await made.responses.create(
     { model: "test-model", input: "hello" },
     { headers: { authorization: "Bearer attacker", "x-api-key": "attacker" } },
   );
@@ -120,51 +121,53 @@ test("SDK models use adapter discovery; supplied fetch, auth ownership and SDK g
   assert.equal(generationRequest.headers.get("x-api-key"), null);
   await session.logout();
   const before = requests.length;
-  await assert.rejects(made.value.models.list());
+  await assert.rejects(made.models.list());
   assert.equal(requests.length, before);
   await session.close();
 });
 
-test("401 rotates OAuth credentials once, retries once and persists the new token", async () => {
-  let inference = 0;
-  let refreshes = 0;
-  const seen: string[] = [];
-  const fetch: typeof globalThis.fetch = async (input, init) => {
-    const request = new Request(input, init);
-    if (request.url.includes("oauth/token")) {
-      refreshes++;
-      return Response.json({ access_token: "rotated", expires_in: 3600 });
-    }
-    if (new URL(request.url).pathname.endsWith("/models")) {
-      return Response.json({ models: [] });
-    }
-    inference++;
-    seen.push(request.headers.get("authorization")!);
-    if (inference === 1) {
-      return Response.json({ error: { message: "expired" } }, { status: 401 });
-    }
-    return new Response(
-      'data: {"type":"response.completed","response":{"id":"resp_ok","object":"response","output":[]}}\n\n',
-      { headers: { "content-type": "text/event-stream" } },
-    );
-  };
-  const session = new ProviderSession({ state: encodeState(state()), fetch });
-  const sdk = await session.createSDK({ maxRetries: 0 });
-  assert.equal(sdk.ok, true);
-  if (!sdk.ok) {
-    return;
-  }
-  let changes = 0;
-  session.onStateChange(() => changes++);
-  await sdk.value.responses.create({ model: "test", input: "hello" });
-  assert.deepEqual(seen, ["Bearer old", "Bearer rotated"]);
-  assert.equal(refreshes, 1);
-  assert.equal(changes, 1);
-  assert.equal(session.getStats().requestsSent, 2);
-  assert.equal(session.getStats().requestsFailed, 1);
-  assert.equal(JSON.parse(session.exportState()!).credentials.access_token, "rotated");
-  await session.close();
-});
+test(
+  "401 rotates OAuth credentials once without waiting for discarded response cleanup",
+  { timeout: 3000 },
+  async () => {
+    let inference = 0;
+    let refreshes = 0;
+    const seen: string[] = [];
+    const fetch: typeof globalThis.fetch = async (input, init) => {
+      const request = new Request(input, init);
+      if (request.url.includes("oauth/token")) {
+        refreshes++;
+        return Response.json({ access_token: "rotated", expires_in: 3600 });
+      }
+      if (new URL(request.url).pathname.endsWith("/models")) {
+        return Response.json({ models: [] });
+      }
+      inference++;
+      seen.push(request.headers.get("authorization")!);
+      if (inference === 1) {
+        return new Response(new ReadableStream({ cancel: () => new Promise<void>(() => {}) }), {
+          status: 401,
+        });
+      }
+      return new Response(
+        'data: {"type":"response.completed","response":{"id":"resp_ok","object":"response","output":[]}}\n\n',
+        { headers: { "content-type": "text/event-stream" } },
+      );
+    };
+    const session = new ProviderSession({ state: encodeState(state()), fetch });
+    const sdk = await session.createSDK({ maxRetries: 0 });
+    let changes = 0;
+    session.onStateChange(() => changes++);
+    await sdk.responses.create({ model: "test", input: "hello" });
+    assert.deepEqual(seen, ["Bearer old", "Bearer rotated"]);
+    assert.equal(refreshes, 1);
+    assert.equal(changes, 1);
+    assert.equal(session.getStats().requestsSent, 2);
+    assert.equal(session.getStats().requestsFailed, 1);
+    assert.equal(JSON.parse(session.exportState()!).credentials.access_token, "rotated");
+    await session.close();
+  },
+);
 
 test("closing inside a state listener stops dispatch and preserves committed state", async () => {
   const session = new ProviderSession();
@@ -175,20 +178,15 @@ test("closing inside a state listener stops dispatch and preserves committed sta
   session.onStateChange(() => {
     later++;
   });
-  assert.equal(
-    (
-      await session.connect("openai-compatibility", {
-        kind: "api-key",
-        apiKey: "secret",
-        baseURL: "https://upstream.invalid/v1",
-      })
-    ).ok,
-    true,
-  );
+  await session.connect("openai-compatibility", {
+    kind: "api-key",
+    apiKey: "secret",
+    baseURL: "https://upstream.invalid/v1",
+  });
   assert.equal(later, 0);
   assert.equal(session.provider, "openai-compatibility");
   assert.ok(session.exportState());
-  assert.equal((await session.checkAuth()).ok, false);
+  await assert.rejects(session.checkAuth());
 });
 
 test("logout inside a state listener does not persist the superseded credentials", async () => {
@@ -210,6 +208,40 @@ test("logout inside a state listener does not persist the superseded credentials
   await session.close();
 });
 
+test("logout emits its own state before a newer connection can commit", async (t) => {
+  const session = new ProviderSession({ state: encodeState(state()), fetch: authFetch });
+  const originalClose = NativeTransport.prototype.close;
+  let release!: () => void;
+  const closing = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  let closeCalls = 0;
+  t.mock.method(NativeTransport.prototype, "close", async function (this: NativeTransport) {
+    if (++closeCalls === 1) await closing;
+    await originalClose.call(this);
+  });
+  const events: (string | null)[] = [];
+  session.onStateChange((saved) => events.push(saved));
+  const loggingOut = session.logout();
+  try {
+    await session.connect("openai-compatibility", {
+      kind: "api-key",
+      apiKey: "new-connection",
+      baseURL: "https://upstream.invalid/v1",
+    });
+    const connected = session.exportState();
+    assert.ok(connected);
+    release();
+    await loggingOut;
+    assert.deepEqual(events, [null, connected]);
+    assert.equal(session.exportState(), connected);
+  } finally {
+    release();
+    await loggingOut;
+    await session.close();
+  }
+});
+
 test("refresh rotation is persisted even when subsequent validation fails", async () => {
   const refreshTokens: unknown[] = [];
   const session = new ProviderSession({
@@ -226,12 +258,96 @@ test("refresh rotation is persisted even when subsequent validation fails", asyn
       return Response.json({ error: "temporary" }, { status: 503 });
     },
   });
-  const checked = await session.checkAuth();
-  assert.equal(checked.ok, false);
+  await assert.rejects(session.checkAuth());
   assert.deepEqual(refreshTokens, ["refresh"]);
   assert.equal(JSON.parse(session.exportState()!).credentials.refresh_token, "rotated-refresh");
-  assert.equal((await session.checkAuth()).ok, false);
-  assert.equal((await session.getAccount()).ok, true);
+  await assert.rejects(session.checkAuth());
+  await session.getAccount();
   assert.deepEqual(refreshTokens, ["refresh"]);
   await session.close();
 });
+
+test(
+  "SDK retry waits honor cancellation and reject hints beyond the request timeout",
+  { timeout: 3000 },
+  async () => {
+    const controller = new AbortController();
+    const unavailable = new AbortController();
+    let attempts = 0;
+    const session = new ProviderSession({
+      state: JSON.stringify({
+        version: 1,
+        provider: "openai-compatibility",
+        authenticatedAt: null,
+        credentials: { apiKey: "fixture", baseURL: "https://fixture.example/v1" },
+      }),
+      replay: false,
+      fetch: async (input, init) => {
+        if (new Request(input, init).method === "GET") return Response.json({ data: [] });
+        attempts++;
+        if (attempts === 1) {
+          setTimeout(() => controller.abort(), 60);
+          return new Response(new ReadableStream({ cancel: () => new Promise<void>(() => {}) }), {
+            status: 429,
+            headers: { "retry-after": "5" },
+          });
+        }
+        if (attempts === 4) return Response.json({ choices: [] });
+        if (attempts === 6) {
+          setTimeout(() => unavailable.abort(), 20);
+          return Response.json({}, { status: 503 });
+        }
+        if (attempts === 7)
+          return new Response(new ReadableStream(), {
+            status: 429,
+            headers: { "retry-after": "10" },
+          });
+        return Response.json(
+          { error: { message: "Fixture exhausted" } },
+          {
+            status: 429,
+            headers: {
+              "retry-after": attempts === 3 ? ".01" : attempts === 5 ? "9007199254740992" : "5",
+            },
+          },
+        );
+      },
+    });
+    try {
+      await assert.rejects(session.createSDK({ maxRetries: -1 }), /maxRetries/);
+      const sdk = await session.createSDK({ maxRetries: 1, timeout: 10_000 });
+      const body = { model: "fixture", messages: [{ role: "user" as const, content: "hi" }] };
+      await assert.rejects(sdk.chat.completions.create(body, { maxRetries: -1 }), /maxRetries/);
+      assert.equal(attempts, 0);
+      await assert.rejects(
+        sdk.chat.completions.create(body, { signal: controller.signal }),
+        /aborted/,
+      );
+      assert.equal(attempts, 1);
+      await assert.rejects(
+        sdk.chat.completions.create(body, { timeout: 1000 }),
+        (error: unknown) =>
+          error instanceof Error &&
+          "status" in error &&
+          error.status === 429 &&
+          "headers" in error &&
+          error.headers instanceof Headers &&
+          error.headers.get("retry-after") === "5",
+      );
+      assert.equal(attempts, 2);
+      assert.deepEqual((await sdk.chat.completions.create(body, { timeout: 250 })).choices, []);
+      assert.equal(attempts, 4);
+      await assert.rejects(sdk.chat.completions.create(body, { timeout: 650 }), { status: 429 });
+      assert.equal(attempts, 5);
+      await assert.rejects(
+        sdk.chat.completions.create(body, { signal: unavailable.signal }),
+        /aborted/,
+      );
+      assert.equal(attempts, 6);
+      await assert.rejects(sdk.chat.completions.create(body, { timeout: 100 }), { status: 429 });
+      assert.equal(attempts, 7);
+    } finally {
+      await session.close();
+    }
+  },
+);

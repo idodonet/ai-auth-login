@@ -1,5 +1,6 @@
 import WebSocket from "ws";
 import { NativeTransport } from "../native.js";
+import { retryAfterSeconds } from "../http.js";
 import { fail, ok } from "../result.js";
 import type { ProviderContext } from "../providers/contract.js";
 import type { Result } from "../types.js";
@@ -45,18 +46,32 @@ export async function connectResponsesSocket(
       ),
     );
     socket.once("unexpected-response", (_request, response) => {
+      const status = response.statusCode;
+      const headers = new Headers();
+      for (const name of ["retry-after", "retry-after-ms"]) {
+        const value = response.headers[name];
+        if (typeof value === "string") headers.set(name, value);
+      }
+      const retryAfter = retryAfterSeconds(headers);
+      resolve({
+        ok: false,
+        error: {
+          code:
+            status === 401 || status === 403
+              ? "auth-required"
+              : status === 404 || status === 405
+                ? "unsupported"
+                : status === 429
+                  ? "rate-limited"
+                  : "provider-error",
+          message: "Responses WebSocket upgrade rejected.",
+          retryable: status === 429,
+          ...(status === undefined ? {} : { status }),
+          ...(retryAfter === undefined ? {} : { retryAfterSeconds: retryAfter }),
+        },
+      });
       response.resume();
       socket.terminate();
-      resolve(
-        fail(
-          response.statusCode === 401 || response.statusCode === 403
-            ? "auth-required"
-            : response.statusCode === 404 || response.statusCode === 405
-              ? "unsupported"
-              : "provider-error",
-          "Responses WebSocket upgrade rejected.",
-        ),
-      );
     });
     socket.once("close", () =>
       resolve(

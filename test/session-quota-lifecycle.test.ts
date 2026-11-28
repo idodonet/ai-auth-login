@@ -1,7 +1,9 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import type { TestContext } from "node:test";
+import { APIUserAbortError } from "openai";
 import { ProviderSession } from "../src/session.js";
+import { SessionError } from "../src/errors.js";
 import { encodeState } from "../src/state.js";
 import type { CredentialState } from "../src/providers/contract.js";
 
@@ -68,20 +70,14 @@ test("quota deadline covers token refresh and late results cannot mutate state",
   const pending = session.getQuota();
   assert.ok(refreshSignal);
   timeout.abort();
-  const result = await pending;
-  assert.equal(result.ok, false);
-  if (!result.ok) assert.equal(result.error.code, "cancelled");
+  await assert.rejects(pending, (error: unknown) => (error as SessionError).code === "cancelled");
   assert.equal(refreshSignal.aborted, true);
   token.resolve(rotated());
   await turn();
   assert.equal(JSON.parse(session.exportState()!).credentials.access_token, "old");
   assert.equal(changes, 0);
   assert.equal(quotaCalls, 0);
-  assert.equal(
-    (await session.checkAuth()).ok,
-    true,
-    "abandoned refresh does not poison future reads",
-  );
+  assert.deepEqual(await session.checkAuth(), { valid: true });
   assert.equal(JSON.parse(session.exportState()!).credentials.access_token, "new");
 });
 
@@ -106,10 +102,10 @@ test("quota timeout does not cancel another caller's shared credential refresh",
   const reading = session.getQuota();
   assert.equal(refreshCalls, 1);
   timeout.abort();
-  assert.equal((await reading).ok, false);
+  await assert.rejects(reading);
   assert.equal(refreshSignal.aborted, false);
   token.resolve(rotated());
-  assert.deepEqual(await checking, { ok: true, value: { valid: true } });
+  assert.deepEqual(await checking, { valid: true });
   assert.equal(JSON.parse(session.exportState()!).credentials.access_token, "new");
   assert.equal(refreshCalls, 1);
 });
@@ -134,10 +130,10 @@ test("a caller joining quota-owned refresh keeps it alive after quota cancellati
   const reading = session.getQuota();
   const checking = session.checkAuth();
   timeout.abort();
-  assert.equal((await reading).ok, false);
+  await assert.rejects(reading);
   assert.equal(refreshSignal.aborted, false);
   token.resolve(rotated());
-  assert.deepEqual(await checking, { ok: true, value: { valid: true } });
+  assert.deepEqual(await checking, { valid: true });
   assert.equal(refreshCalls, 1);
 });
 
@@ -154,9 +150,7 @@ test("session close settles quota waiting for a noncooperative credential fetch"
   const before = session.exportState();
   const reading = session.getQuota();
   await session.close();
-  const result = await reading;
-  assert.equal(result.ok, false);
-  if (!result.ok) assert.equal(result.error.code, "closed");
+  await assert.rejects(reading, (error: unknown) => (error as SessionError).code === "closed");
   assert.equal(refreshSignal.aborted, true);
   token.resolve(rotated());
   await turn();
@@ -176,9 +170,7 @@ test("logout settles quota during refresh without starting a stale quota request
   t.after(() => session.close());
   const reading = session.getQuota();
   await session.logout();
-  const result = await reading;
-  assert.equal(result.ok, false);
-  if (!result.ok) assert.equal(result.error.code, "cancelled");
+  await assert.rejects(reading, (error: unknown) => (error as SessionError).code === "cancelled");
   token.resolve(rotated());
   await turn();
   assert.equal(session.exportState(), null);
@@ -203,9 +195,7 @@ test("quota's original deadline is retained after refresh and aborts quota I/O",
   const reading = session.getQuota();
   await receivedQuota.promise;
   timeout.abort();
-  const result = await reading;
-  assert.equal(result.ok, false);
-  if (!result.ok) assert.equal(result.error.code, "cancelled");
+  await assert.rejects(reading, (error: unknown) => (error as SessionError).code === "cancelled");
   assert.equal(quotaSignal.aborted, true);
   stalled.resolve(quota());
   assert.equal(JSON.parse(session.exportState()!).credentials.access_token, "new");
@@ -225,19 +215,12 @@ test("account switch cannot turn an old quota read into the new account's result
   });
   t.after(() => session.close());
   const reading = session.getQuota();
-  assert.equal(
-    (
-      await session.connect("openai-compatibility", {
-        kind: "api-key",
-        apiKey: "another",
-        baseURL: "https://example.invalid/v1",
-      })
-    ).ok,
-    true,
-  );
-  const result = await reading;
-  assert.equal(result.ok, false);
-  if (!result.ok) assert.equal(result.error.code, "cancelled");
+  await session.connect("openai-compatibility", {
+    kind: "api-key",
+    apiKey: "another",
+    baseURL: "https://example.invalid/v1",
+  });
+  await assert.rejects(reading, (error: unknown) => (error as SessionError).code === "cancelled");
   token.resolve(rotated());
   await turn();
   assert.equal(session.provider, "openai-compatibility");
@@ -250,9 +233,10 @@ test("a state listener closing the session prevents a successful auth result", a
   session.onStateChange(() => {
     void session.close();
   });
-  const result = await session.checkAuth();
-  assert.equal(result.ok, false);
-  if (!result.ok) assert.equal(result.error.code, "closed");
+  await assert.rejects(
+    session.checkAuth(),
+    (error: unknown) => (error as SessionError).code === "closed",
+  );
   await session.close();
 });
 
@@ -271,9 +255,7 @@ test("socket cancellation includes credential refresh before opening a connectio
   const opening = session.openResponsesSocket({ signal: controller.signal });
   assert.ok(refreshSignal);
   controller.abort();
-  const result = await opening;
-  assert.equal(result.ok, false);
-  if (!result.ok) assert.equal(result.error.code, "cancelled");
+  await assert.rejects(opening, (error: unknown) => (error as SessionError).code === "cancelled");
   assert.equal(refreshSignal.aborted, true);
   token.resolve(rotated());
   await turn();
@@ -300,12 +282,10 @@ test("SDK request cancellation releases its credential refresh waiter", async (t
   });
   t.after(() => session.close());
   const sdk = await session.createSDK({ maxRetries: 0 });
-  assert.ok(sdk.ok);
-  if (!sdk.ok) return;
   const now = Date.now();
   t.mock.method(Date, "now", () => now + 7_200_000);
   const controller = new AbortController();
-  const response = sdk.value.responses.create(
+  const response = sdk.responses.create(
     { model: "test", input: "hello" },
     { signal: controller.signal },
   );
@@ -341,14 +321,12 @@ test("SDK cancellation during forced 401 refresh stops the retry", async (t) => 
   });
   t.after(() => session.close());
   const sdk = await session.createSDK({ maxRetries: 0 });
-  assert.ok(sdk.ok);
-  if (!sdk.ok) return;
   const controller = new AbortController();
-  const response = sdk.value.responses.create(
+  const response = sdk.responses.create(
     { model: "test", input: "hello" },
     { signal: controller.signal },
   );
-  const rejected = assert.rejects(response);
+  const rejected = assert.rejects(response, APIUserAbortError);
   await refreshing.promise;
   controller.abort();
   await rejected;

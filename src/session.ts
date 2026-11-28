@@ -1,14 +1,24 @@
 import type WebSocket from "ws";
 import { randomUUID } from "node:crypto";
+import { setTimeout as delay } from "node:timers/promises";
 import { ConversationReplay, ReplayError } from "./replay.js";
 import OpenAI from "openai";
 import { NativeTransport, NativeProtocolError } from "./native.js";
-import { discardResponse } from "./http.js";
+import {
+  discardResponse,
+  hasBackpressure,
+  retryAfterMilliseconds,
+  retryAfterSeconds,
+  shouldRetryHTTP,
+} from "./http.js";
 import { refreshClientVersion } from "./providers/client-versions.js";
+import { isAntigravityGenerationPath } from "./providers/antigravity/index.js";
+import { CredentialLock, CredentialLockedError, credentialLockKey } from "./lock.js";
 import { recoverStream } from "./stream-recovery.js";
 import { responsesToChat, executeChat, normalizeResponsesResponse } from "./protocols/responses.js";
 import { executeOpenAI } from "./protocols/openai.js";
 import { fail, ok } from "./result.js";
+import { SessionError } from "./errors.js";
 import { decodeState, encodeState } from "./state.js";
 import { countedFetch, errorResponse, ownResponse } from "./transport.js";
 import { getProvider, listProviders } from "./providers/registry.js";
@@ -28,7 +38,9 @@ import type {
   Provider,
   ProviderDescriptor,
   ProviderInput,
+  ProviderError,
   Quota,
+  QuotaWindow,
   RelayConnection,
   Result,
   SavedState,
@@ -45,6 +57,86 @@ interface CredentialRefresh {
   settled: boolean;
 }
 
+/** Limits in-flight Antigravity generations for a credential. */
+interface AntigravityGuard {
+  limit: number;
+  quota: boolean;
+  lock: boolean | { timeoutMs?: number; staleMs?: number };
+  active: number;
+  waiters: (() => void)[];
+}
+
+interface AntigravityQuotaEntry {
+  key: string;
+  cached?: AntigravityQuotaSnapshot;
+  pending?: Promise<AntigravityQuotaSnapshot>;
+}
+
+interface AntigravityQuotaSnapshot {
+  expiresAt: number;
+  windows: Quota["windows"];
+  rateLimit?: ProviderError;
+}
+
+const antigravityQuotaCacheMs = 10 * 60_000;
+const antigravityQuotaResetRetryMs = 30_000;
+const antigravityQuotaDefaultBackoffSeconds = 60;
+
+function validRetryCount(value: number): boolean {
+  return Number.isSafeInteger(value) && value >= 0;
+}
+
+interface SDKRetryBudget {
+  attempt: number;
+  remaining: number;
+  deadline: number;
+  callerSignal?: AbortSignal | null;
+}
+
+const sdkRetryBudgets = new WeakMap<Headers, SDKRetryBudget>();
+
+class SessionSDK extends OpenAI {
+  protected override async prepareOptions(options: Awaited<Parameters<OpenAI["request"]>[0]>) {
+    if (!validRetryCount(options.maxRetries ?? this.maxRetries))
+      throw new RangeError("maxRetries must be a nonnegative integer.");
+    await super.prepareOptions(options);
+  }
+
+  override async buildRequest(...args: Parameters<OpenAI["buildRequest"]>) {
+    const request = await super.buildRequest(...args);
+    const [options, attempt] = args;
+    const retryCount = attempt?.retryCount ?? 0;
+    const headers = new Headers(request.req.headers);
+    request.req.headers = headers;
+    sdkRetryBudgets.set(headers, {
+      attempt: retryCount,
+      remaining: (options.maxRetries ?? this.maxRetries) - retryCount,
+      deadline: Date.now() + request.timeout,
+      callerSignal: options.signal,
+    });
+    return request;
+  }
+}
+
+/**
+ * Returns the soonest-resetting window when every numerically reported quota
+ * window is exhausted; any remaining allowance means generation may proceed.
+ */
+function antigravityExhausted(windows: Quota["windows"]): QuotaWindow | null {
+  if (!windows.length) return null;
+  let exhausted: QuotaWindow | null = null;
+  for (const window of windows) {
+    if (window.remainingPercent === null) continue;
+    if (window.remainingPercent > 0) return null;
+    if (
+      !exhausted ||
+      Date.parse(window.resetsAt ?? "9999") < Date.parse(exhausted.resetsAt ?? "9999")
+    )
+      exhausted = window;
+  }
+  return exhausted;
+}
+
 export class ProviderSession {
   private state: CredentialState | null = null;
   private restoreFailure: "missing-state" | "invalid-state" | "unsupported-state-version" =
@@ -57,6 +149,9 @@ export class ProviderSession {
   private listeners = new Set<(state: SavedState | null) => void>();
   private controllers = new Set<AbortController>();
   private logins = new Set<() => void>();
+  private antigravityGuard: AntigravityGuard | null = null;
+  private readonly credentialLock = new CredentialLock();
+  private antigravityQuota = new WeakMap<typeof globalThis.fetch, AntigravityQuotaEntry>();
   private stats: SessionStats = {
     startedAt: new Date().toISOString(),
     requestsSent: 0,
@@ -70,6 +165,19 @@ export class ProviderSession {
     this.native.fetch(input, init);
   constructor(options: SessionOptions = {}) {
     this.network = options.fetch ?? this.defaultNetwork;
+    const guard = options.antigravity;
+    if (guard) {
+      const limit = guard.maxConcurrent ?? 2;
+      if (!Number.isSafeInteger(limit) || limit < 1)
+        throw new TypeError("antigravity.maxConcurrent must be a positive integer.");
+      this.antigravityGuard = {
+        limit,
+        quota: guard.quotaGuard ?? true,
+        lock: guard.lock ?? true,
+        active: 0,
+        waiters: [],
+      };
+    }
     this.replay = options.replay === false ? undefined : new ConversationReplay(options.replay);
     if (options.state !== undefined) {
       const restored = decodeState(options.state);
@@ -83,7 +191,6 @@ export class ProviderSession {
       }
     }
   }
-
   private getAdapter(provider: ProviderInput): ProviderAdapter | undefined {
     let adapter = this.adapters.get(provider);
     if (!adapter) {
@@ -94,6 +201,184 @@ export class ProviderSession {
     }
     return adapter;
   }
+
+  private antigravityQuotaSnapshot(
+    credentials: Record<string, unknown>,
+    fetch: typeof globalThis.fetch,
+  ): Promise<AntigravityQuotaSnapshot> {
+    // Quota belongs to an account and the transport that read it.
+    const key = credentialLockKey(credentials);
+    const existing = this.antigravityQuota.get(fetch);
+    const entry: AntigravityQuotaEntry = existing?.key === key ? existing : { key };
+    const cached = entry.cached;
+    if (cached && Date.now() < cached.expiresAt) {
+      return Promise.resolve(cached);
+    }
+    if (entry.pending) return entry.pending;
+    // A failed or unsupported check stays empty for the cache window: block less,
+    // probe again later.
+    this.antigravityQuota.set(fetch, entry);
+    entry.pending = this.getQuotaResult(fetch)
+      .then((quota) => {
+        const windows = quota.ok && quota.value.supported ? quota.value.windows : [];
+        const now = Date.now();
+        if (
+          !quota.ok &&
+          (quota.error.code === "rate-limited" || quota.error.retryAfterSeconds !== undefined)
+        ) {
+          const seconds = quota.error.retryAfterSeconds ?? antigravityQuotaDefaultBackoffSeconds;
+          return (entry.cached = {
+            expiresAt: now + seconds * 1000,
+            windows,
+            rateLimit: quota.error,
+          });
+        }
+        const resetAt = Date.parse(antigravityExhausted(windows)?.resetsAt ?? "");
+        const expiresAt = Number.isFinite(resetAt)
+          ? Math.min(
+              now + antigravityQuotaCacheMs,
+              resetAt > now ? resetAt : now + antigravityQuotaResetRetryMs,
+            )
+          : now + antigravityQuotaCacheMs;
+        return (entry.cached = { expiresAt, windows });
+      })
+      .finally(() => {
+        delete entry.pending;
+      });
+    return entry.pending;
+  }
+
+  /**
+   * Limits Antigravity generation requests to the configured concurrency and,
+   * when every reported quota window is exhausted, holds the request locally
+   * instead of sending it upstream. Returns a 429 response to short-circuit,
+   * or null once the caller may proceed (and has taken a concurrency slot that
+   * releases when the operation finishes).
+   */
+  private async antigravityHold(
+    operation: {
+      finish(): void;
+      context: ProviderContext;
+    },
+    credentials: Record<string, unknown>,
+  ): Promise<Response | null> {
+    const guard = this.antigravityGuard;
+    if (!guard) return null;
+    const signal = operation.context.signal;
+    if (guard.quota) {
+      const snapshot = await this.awaitResult(
+        this.antigravityQuotaSnapshot(credentials, operation.context.fetch).then(ok),
+        signal,
+      );
+      signal.throwIfAborted();
+      if (snapshot.ok && snapshot.value.rateLimit) {
+        const remaining = Math.max(0, Math.ceil((snapshot.value.expiresAt - Date.now()) / 1000));
+        return errorResponse(
+          { ...snapshot.value.rateLimit, retryAfterSeconds: remaining },
+          snapshot.value.rateLimit.status,
+        );
+      }
+      const exhausted = snapshot.ok ? antigravityExhausted(snapshot.value.windows) : null;
+      if (exhausted) {
+        const milliseconds = Date.parse(exhausted.resetsAt ?? "") - Date.now();
+        const retryAfter = Number.isFinite(milliseconds)
+          ? String(
+              milliseconds > 0
+                ? Math.min(3600, Math.ceil(milliseconds / 1000))
+                : antigravityQuotaResetRetryMs / 1000,
+            )
+          : "600";
+        return Response.json(
+          {
+            error: {
+              message: `Antigravity quota windows are exhausted; the request was held locally instead of being sent upstream${
+                exhausted.resetsAt ? ` (resets ${exhausted.resetsAt})` : ""
+              }.`,
+              type: "rate_limit_error",
+            },
+          },
+          { status: 429, headers: { "retry-after": retryAfter, "x-should-retry": "false" } },
+        );
+      }
+    }
+    const release = await new Promise<(() => void) | null>((resolve) => {
+      if (signal.aborted) return resolve(null);
+      let settled = false;
+      const take = () => {
+        if (settled) return;
+        settled = true;
+        signal.removeEventListener("abort", onAbort);
+        if (signal.aborted) {
+          guard.waiters.shift()?.();
+          return resolve(null);
+        }
+        guard.active++;
+        let released = false;
+        resolve(() => {
+          if (released) return;
+          released = true;
+          guard.active--;
+          guard.waiters.shift()?.();
+        });
+      };
+      // A caller aborted while queued must reject promptly, not wait for the
+      // active request to release its slot.
+      const onAbort = () => {
+        if (settled) return;
+        settled = true;
+        const index = guard.waiters.indexOf(take);
+        if (index >= 0) guard.waiters.splice(index, 1);
+        resolve(null);
+      };
+      signal.addEventListener("abort", onAbort, { once: true });
+      if (guard.active < guard.limit) take();
+      else guard.waiters.push(take);
+    });
+    if (!release) {
+      // No slot was taken: the only way out of the wait without a slot is an abort.
+      throw signal.reason ?? new DOMException("Operation was cancelled.", "AbortError");
+    }
+    const releases: (() => void)[] = [release];
+    if (guard.lock) {
+      try {
+        const unlocked = await this.credentialLock.acquire(
+          credentialLockKey(credentials),
+          typeof guard.lock === "object" ? guard.lock : {},
+          signal,
+        );
+        releases.push(unlocked);
+      } catch (error) {
+        for (const release of releases) release();
+        // A caller abort while waiting on the lock is a cancellation, not a lock
+        // conflict: surface the abort instead of a synthetic 423.
+        if (signal.aborted) throw signal.reason;
+        if (error instanceof CredentialLockedError)
+          return Response.json(
+            {
+              error: {
+                message: error.message,
+                type: "server_error",
+              },
+            },
+            { status: 423, headers: { "retry-after": "30" } },
+          );
+        throw error;
+      }
+    }
+    const finish = operation.finish;
+    operation.finish = () => {
+      signal.removeEventListener("abort", operation.finish);
+      for (const release of releases) release();
+      finish();
+    };
+    signal.addEventListener("abort", operation.finish, { once: true });
+    if (signal.aborted) {
+      operation.finish();
+      signal.throwIfAborted();
+    }
+    return null;
+  }
+
   get provider(): Provider | null {
     return this.state?.provider ?? null;
   }
@@ -238,6 +523,8 @@ export class ProviderSession {
     this.generation++;
     this.revision++;
     this.refresh.clear();
+    // A new credential invalidates any cached or in-flight quota snapshot.
+    this.antigravityQuota = new WeakMap();
     this.abortResources();
     const nativeClosed = this.resetNative();
     const previous = [...new Set(this.adapters.values())].filter((value) => value !== adapter);
@@ -253,7 +540,15 @@ export class ProviderSession {
     return previous.close();
   }
 
-  async checkAuth(): Promise<Result<AuthStatus>> {
+  private unwrap<T>(result: Result<T>): T {
+    if (result.ok) return result.value;
+    throw new SessionError(result.error);
+  }
+
+  async checkAuth(): Promise<AuthStatus> {
+    return this.unwrap(await this.checkAuthResult());
+  }
+  private async checkAuthResult(): Promise<Result<AuthStatus>> {
     return this.checkCredentials();
   }
   private async awaitResult<T>(
@@ -400,7 +695,13 @@ export class ProviderSession {
     return this.stale(generation) ?? result;
   }
 
-  async beginAuth(provider: ProviderInput, options?: AuthOptions): Promise<Result<AuthSession>> {
+  async beginAuth(provider: ProviderInput, options?: AuthOptions): Promise<AuthSession> {
+    return this.unwrap(await this.beginAuthResult(provider, options));
+  }
+  private async beginAuthResult(
+    provider: ProviderInput,
+    options?: AuthOptions,
+  ): Promise<Result<AuthSession>> {
     if (this.closed) {
       return fail("closed", "Session is closed.");
     }
@@ -478,7 +779,9 @@ export class ProviderSession {
             url: login.url,
             expiresAt: login.expiresAt,
             cancel,
-            complete: (url: string) => complete(() => login.complete(url)),
+            complete: async (url: string) => {
+              this.unwrap(await complete(() => login.complete(url)));
+            },
           }
         : {
             kind: "device",
@@ -486,12 +789,20 @@ export class ProviderSession {
             userCode: login.userCode,
             expiresAt: login.expiresAt,
             cancel,
-            wait: () => complete(() => login.wait()),
+            wait: async () => {
+              this.unwrap(await complete(() => login.wait()));
+            },
           },
     );
   }
 
-  async connect(provider: ProviderInput, credentials: ConnectCredentials): Promise<Result<void>> {
+  async connect(provider: ProviderInput, credentials: ConnectCredentials): Promise<void> {
+    return this.unwrap(await this.connectResult(provider, credentials));
+  }
+  private async connectResult(
+    provider: ProviderInput,
+    credentials: ConnectCredentials,
+  ): Promise<Result<void>> {
     if (this.closed) {
       return fail("closed", "Session is closed.");
     }
@@ -560,21 +871,31 @@ export class ProviderSession {
       operation.finish();
     }
   }
-  async getAccount(): Promise<Result<Account | null>> {
+  async getAccount(): Promise<Account | null> {
+    return this.unwrap(await this.getAccountResult());
+  }
+  private async getAccountResult(): Promise<Result<Account | null>> {
     return this.read((adapter, state, context) => adapter.getAccount(state, context));
   }
-  async getQuota(): Promise<Result<Quota>> {
-    return this.read(
-      (adapter, state, context) => adapter.getQuota(state, context),
-      undefined,
-      60_000,
-    );
+  async getQuota(): Promise<Quota> {
+    return this.unwrap(await this.getQuotaResult());
   }
-  async listModels(): Promise<Result<readonly Model[]>> {
+  private async getQuotaResult(fetch?: typeof globalThis.fetch): Promise<Result<Quota>> {
+    return this.read((adapter, state, context) => adapter.getQuota(state, context), fetch, 60_000);
+  }
+  async listModels(): Promise<readonly Model[]> {
+    return this.unwrap(await this.listModelsResult());
+  }
+  private async listModelsResult(): Promise<Result<readonly Model[]>> {
     return this.read((adapter, state, context) => adapter.listModels(state, context));
   }
 
   async openResponsesSocket(
+    options: { signal?: AbortSignal; headers?: HeadersInit } = {},
+  ): Promise<WebSocket> {
+    return this.unwrap(await this.openResponsesSocketResult(options));
+  }
+  private async openResponsesSocketResult(
     options: { signal?: AbortSignal; headers?: HeadersInit } = {},
   ): Promise<Result<WebSocket>> {
     const generation = this.generation;
@@ -612,6 +933,13 @@ export class ProviderSession {
     input:
       | OpenAI.Chat.Completions.ChatCompletionCreateParamsNonStreaming
       | OpenAI.Responses.ResponseCreateParamsNonStreaming,
+  ): Promise<TokenCount> {
+    return this.unwrap(await this.countTokensResult(input));
+  }
+  private async countTokensResult(
+    input:
+      | OpenAI.Chat.Completions.ChatCompletionCreateParamsNonStreaming
+      | OpenAI.Responses.ResponseCreateParamsNonStreaming,
   ): Promise<Result<TokenCount>> {
     return this.read(async (adapter, state, context) => {
       let body: typeof input | Record<string, unknown>;
@@ -630,18 +958,25 @@ export class ProviderSession {
         context,
       );
       if (!response.ok) {
-        await discardResponse(response);
-        return fail(
-          response.status === 404
-            ? "unsupported"
-            : response.status === 401 || response.status === 403
-              ? "auth-required"
-              : response.status === 429
-                ? "rate-limited"
-                : "provider-error",
-          "Token counting failed.",
-          response.status === 429 || response.status >= 500,
-        );
+        void discardResponse(response);
+        const retryAfter = retryAfterSeconds(response.headers);
+        return {
+          ok: false,
+          error: {
+            code:
+              response.status === 404
+                ? "unsupported"
+                : response.status === 401 || response.status === 403
+                  ? "auth-required"
+                  : response.status === 429
+                    ? "rate-limited"
+                    : "provider-error",
+            message: "Token counting failed.",
+            retryable: response.status === 429 || response.status >= 500,
+            status: response.status,
+            ...(retryAfter === undefined ? {} : { retryAfterSeconds: retryAfter }),
+          },
+        };
       }
       const value = (await response.json()) as { input_tokens?: unknown; estimated?: boolean };
       if (!Number.isSafeInteger(value.input_tokens) || Number(value.input_tokens) < 0)
@@ -650,7 +985,12 @@ export class ProviderSession {
     });
   }
 
-  async createSDK(options: SDKOptions = {}): Promise<Result<OpenAI>> {
+  async createSDK(options: SDKOptions = {}): Promise<OpenAI> {
+    return this.unwrap(await this.createSDKResult(options));
+  }
+  private async createSDKResult(options: SDKOptions = {}): Promise<Result<OpenAI>> {
+    if (options.maxRetries !== undefined && !validRetryCount(options.maxRetries))
+      return fail("invalid-state", "maxRetries must be a nonnegative integer.");
     if (
       options.conversationId !== undefined &&
       (typeof options.conversationId !== "string" ||
@@ -740,6 +1080,19 @@ export class ProviderSession {
       const adapter = this.getAdapter(state.provider)!;
       const operation = this.context(network, request.signal);
       try {
+        // Quota display and model listing stay ungated; only generation flows
+        // through the Antigravity concurrency and quota guardrails.
+        if (
+          state.provider === "antigravity" &&
+          request.method === "POST" &&
+          isAntigravityGenerationPath(url.pathname)
+        ) {
+          const blocked = await this.antigravityHold(operation, state.credentials);
+          if (blocked) {
+            operation.finish();
+            return blocked;
+          }
+        }
         if (request.method === "GET" && /^\/v1\/models(?:\/[^/]+)?\/?$/.test(url.pathname)) {
           const models = await this.safe(
             () => adapter.listModels(state, operation.context),
@@ -859,6 +1212,15 @@ export class ProviderSession {
             { validate: false, forceRefresh: true },
             operation.context.signal,
           );
+          if (operation.context.signal.aborted) {
+            void discardResponse(response);
+            operation.context.signal.throwIfAborted();
+          }
+          if (!refreshed.ok && refreshed.error.code === "rate-limited") {
+            void discardResponse(response);
+            operation.finish();
+            return errorResponse(refreshed.error);
+          }
           if (
             refreshed.ok &&
             refreshed.value.valid &&
@@ -866,7 +1228,8 @@ export class ProviderSession {
             JSON.stringify(this.state.credentials) !== JSON.stringify(state.credentials) &&
             !this.stale(generation)
           ) {
-            await response.body?.cancel();
+            void discardResponse(response);
+            operation.context.signal.throwIfAborted();
             state = structuredClone(this.state);
             response = await adapter.execute(retryRequest, state, executionContext);
           }
@@ -876,7 +1239,7 @@ export class ProviderSession {
         }
         const changed = this.stale(generation);
         if (changed) {
-          await response.body?.cancel();
+          void discardResponse(response);
           operation.finish();
           return errorResponse(changed.error, 401);
         }
@@ -902,13 +1265,18 @@ export class ProviderSession {
       }
     };
     return ok(
-      new OpenAI({
+      new SessionSDK({
         ...managed,
         apiKey: "internally-managed",
         baseURL: "https://provider-session.invalid/v1",
         fetch: async (input, init) => {
           const source = new Request(input, init);
-          const operation = this.context(network, source.signal, options.timeout ?? 600_000);
+          const budget =
+            init?.headers instanceof Headers ? sdkRetryBudgets.get(init.headers) : undefined;
+          const timeout = budget
+            ? Math.max(1, budget.deadline - Date.now())
+            : (options.timeout ?? 600_000);
+          const operation = this.context(network, source.signal, timeout);
           try {
             const state = this.state;
             const scope =
@@ -925,11 +1293,48 @@ export class ProviderSession {
                     scope,
                   )
                 : { request: source, capture: async (response: Response) => response };
-            const response = await recoverStream(
+            let response = await recoverStream(
               new Request(replay.request, { signal: operation.context.signal }),
               dispatch,
               options.streamRetries ?? 3,
             );
+            if (!response.ok && (hasBackpressure(response) || shouldRetryHTTP(response))) {
+              const headers = new Headers(response.headers);
+              const waitMs =
+                retryAfterMilliseconds(headers) ??
+                Math.min(500 * 2 ** (budget?.attempt ?? 0), 8000) * (1 - Math.random() * 0.25);
+              if (
+                budget &&
+                budget.remaining > 0 &&
+                shouldRetryHTTP(response) &&
+                !(init?.body instanceof ReadableStream) &&
+                waitMs < budget.deadline - Date.now() &&
+                waitMs <= 2_147_483_647
+              ) {
+                void discardResponse(response);
+                try {
+                  await delay(waitMs, undefined, { signal: operation.context.signal });
+                  // The wait has elapsed. The SDK still owns the next attempt and its retry count.
+                  headers.delete("retry-after");
+                  headers.set("retry-after-ms", "0");
+                } catch (error) {
+                  if (budget.callerSignal?.aborted) throw error;
+                  headers.set("x-should-retry", "false");
+                }
+                response = new Response(null, {
+                  status: response.status,
+                  statusText: response.statusText,
+                  headers,
+                });
+              } else {
+                headers.set("x-should-retry", "false");
+                response = new Response(response.body, {
+                  status: response.status,
+                  statusText: response.statusText,
+                  headers,
+                });
+              }
+            }
             return ownResponse(
               await replay.capture(response),
               operation.finish,
@@ -962,14 +1367,18 @@ export class ProviderSession {
     this.generation++;
     this.revision++;
     this.refresh.clear();
+    this.antigravityQuota = new WeakMap();
     this.abortResources();
     this.state = null;
     this.restoreFailure = "missing-state";
-    await this.resetNative();
-    this.emit();
+    const nativeClosed = this.resetNative();
     const previous = [...new Set(this.adapters.values())];
     this.adapters.clear();
-    await Promise.allSettled(previous.map((adapter) => adapter.close?.()));
+    this.emit();
+    await Promise.all([
+      nativeClosed,
+      Promise.allSettled(previous.map((adapter) => adapter.close?.())),
+    ]);
   }
   async close(): Promise<void> {
     if (this.closed) {

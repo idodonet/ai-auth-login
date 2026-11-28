@@ -977,7 +977,7 @@ export async function normalizeResponsesResponse(
         prefix += decoder.decode(chunk.value, { stream: true });
       }
     } catch (error) {
-      await reader.cancel().catch(() => {});
+      abort();
       reader.releaseLock();
       throw error;
     } finally {
@@ -1002,9 +1002,10 @@ export async function normalizeResponsesResponse(
               controller.error(error);
             }
           },
-          async cancel(reason) {
-            await reader.cancel(reason);
+          cancel(reason) {
+            const cancelled = reader.cancel(reason);
             reader.releaseLock();
+            return cancelled;
           },
         },
         { highWaterMark: 0 },
@@ -1027,10 +1028,17 @@ export async function normalizeResponsesResponse(
     if (value.type === "response.failed" || value.type === "error") {
       const error = value.response?.error ?? value.error ?? value;
       const code = error.status ?? error.code;
-      return Response.json(
-        { error },
-        { status: Number.isInteger(code) && code >= 400 && code <= 599 ? code : 502 },
-      );
+      const status = Number.isInteger(code) && code >= 400 && code <= 599 ? code : 502;
+      const headers = new Headers();
+      for (const [header, hint] of [
+        ["retry-after", error.retry_after],
+        ["retry-after-ms", error.retry_after_ms],
+      ]) {
+        if (typeof hint === "string" && !/[\r\n\0]/.test(hint)) headers.set(header, hint);
+      }
+      // A terminal stream error cannot be retried as if no generation started.
+      headers.set("x-should-retry", "false");
+      return Response.json({ error }, { status, headers });
     }
   }
   return protocolError("Upstream stream ended before completing a response", 502);

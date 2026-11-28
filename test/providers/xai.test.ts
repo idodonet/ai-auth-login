@@ -3,6 +3,7 @@ import test from "node:test";
 import { xai } from "../../src/providers/xai/index.js";
 import type { ProviderContext, CredentialState } from "../../src/providers/contract.js";
 import { ProviderSession } from "../../src/session.js";
+import { SessionError } from "../../src/errors.js";
 import { encodeState } from "../../src/state.js";
 const context = (fetch: typeof globalThis.fetch): ProviderContext => ({
   fetch,
@@ -30,12 +31,10 @@ test("xAI refresh distinguishes throttling and configuration errors from revoked
       fetch: async () => Response.json(body, { status }),
     });
     try {
-      const result = await session.checkAuth();
-      assert.equal(result.ok, false);
-      if (!result.ok) {
-        assert.equal(result.error.code, code);
-        assert.equal(result.error.retryable, retryable);
-      }
+      await assert.rejects(session.checkAuth(), (error: unknown) => {
+        const sessionError = error as SessionError;
+        return sessionError.code === code && sessionError.retryable === retryable;
+      });
     } finally {
       await session.close();
     }

@@ -1,5 +1,6 @@
 import { estimateTokens } from "../../protocols/tokens.js";
 import { fail, ok } from "../../result.js";
+import { discardResponse, retryAfterSeconds } from "../../http.js";
 import type { Model, Result } from "../../types.js";
 import type { CredentialState, ProviderAdapter, ProviderContext } from "../contract.js";
 
@@ -90,16 +91,23 @@ export function createProvider(): ProviderAdapter {
     try {
       const response = await execute(new Request("https://sdk.invalid/v1/models"), state, context);
       if (!response.ok) {
-        await response.body?.cancel().catch(() => {});
-        return fail(
-          response.status === 401 || response.status === 403
-            ? "auth-required"
-            : response.status === 429
-              ? "rate-limited"
-              : "provider-error",
-          `Model discovery failed (${response.status})`,
-          response.status === 429 || response.status >= 500,
-        );
+        void discardResponse(response);
+        const retryAfter = retryAfterSeconds(response.headers);
+        return {
+          ok: false,
+          error: {
+            code:
+              response.status === 401 || response.status === 403
+                ? "auth-required"
+                : response.status === 429
+                  ? "rate-limited"
+                  : "provider-error",
+            message: `Model discovery failed (${response.status})`,
+            retryable: response.status === 429 || response.status >= 500,
+            status: response.status,
+            ...(retryAfter === undefined ? {} : { retryAfterSeconds: retryAfter }),
+          },
+        };
       }
       const body: unknown = await response.json();
       if (!body || typeof body !== "object" || !("data" in body) || !Array.isArray(body.data)) {

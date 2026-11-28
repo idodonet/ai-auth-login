@@ -1,6 +1,7 @@
 import { reasoningPrefix, compactionPrefix } from "../../protocols/capsules.js";
 import { requestBody } from "../../protocols/openai.js";
 import { ok, fail } from "../../result.js";
+import { rateLimitFailure } from "../../http.js";
 import type { QuotaBalance, Result } from "../../types.js";
 import type { ProviderAdapter, CredentialState, ProviderContext, JsonValue } from "../contract.js";
 import { executeAnthropic } from "../../protocols/anthropic.js";
@@ -56,6 +57,8 @@ async function jsonRequest(
       redirect: "error",
     });
     if (!response.ok) {
+      if (response.status === 429)
+        return rateLimitFailure(response, "Claude request was rate limited.");
       if (tokenRequest && response.status === 400) {
         const data: unknown = await response.json().catch(() => null);
         if (record(data).error === "invalid_grant") {
@@ -64,13 +67,9 @@ async function jsonRequest(
       }
       if (!response.body?.locked) await response.body?.cancel().catch(() => {});
       return fail(
-        response.status === 401 || response.status === 403
-          ? "auth-required"
-          : response.status === 429
-            ? "rate-limited"
-            : "provider-error",
+        response.status === 401 || response.status === 403 ? "auth-required" : "provider-error",
         `Claude request failed (${response.status}).`,
-        response.status === 429 || response.status >= 500,
+        response.status >= 500,
       );
     }
     const data: unknown = await response.json();

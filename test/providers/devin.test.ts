@@ -102,12 +102,11 @@ test("Devin explicitly validates once and skips status during SDK requests", asy
     },
   });
   try {
-    assert.deepEqual(await session.checkAuth(), { ok: true, value: { valid: true } });
+    assert.deepEqual(await session.checkAuth(), { valid: true });
     assert.equal(statuses, 1);
     const sdk = await session.createSDK();
-    assert.ok(sdk.ok);
     assert.equal(statuses, 2);
-    const chat = await sdk.value.chat.completions.create({
+    const chat = await sdk.chat.completions.create({
       model: "swe-2",
       messages: [{ role: "user", content: "hello" }],
     });

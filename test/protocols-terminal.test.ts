@@ -3,12 +3,12 @@ import test from "node:test";
 import { executeAnthropic } from "../src/protocols/anthropic.js";
 import { executeGemini, executeInteractions } from "../src/protocols/gemini.js";
 
-function request(path = "chat/completions") {
+function request(path = "chat/completions", stream = true) {
   return new Request(`https://internal/v1/${path}`, {
     method: "POST",
     body: JSON.stringify({
       model: "test",
-      stream: true,
+      stream,
       ...(path === "responses" ? { input: "hello" } : { messages: [] }),
     }),
   });
@@ -45,6 +45,21 @@ test("Gemini streaming prompt block becomes an error in Chat and Responses", asy
     assert.match(output, /content_filter/);
     assert.match(output, /SAFETY/);
     assert.doesNotMatch(output, /response.completed|\[DONE\]/);
+  }
+});
+
+test("Gemini non-streaming rejects an empty completion and preserves prompt blocks", async () => {
+  for (const path of ["chat/completions", "responses"]) {
+    const empty = await executeGemini(request(path, false), async () =>
+      Response.json({ response: { candidates: [] } }),
+    );
+    assert.equal(empty.status, 502);
+
+    const blocked = await executeGemini(request(path, false), async () =>
+      Response.json({ candidates: [], promptFeedback: { blockReason: "SAFETY" } }),
+    );
+    assert.equal(blocked.status, 400);
+    assert.equal((await blocked.json()).error.code, "content_filter");
   }
 });
 

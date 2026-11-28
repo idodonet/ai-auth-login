@@ -28,19 +28,17 @@ test("OAuth discovery uses CLIProxyAPI tier catalogs, including builtins, withou
     });
     try {
       const result = await session.listModels();
-      assert.ok(result.ok);
       assert.equal(calls, 0);
-      const ids = result.value.map((model) => model.id);
+      const ids = result.map((model) => model.id);
       catalogs.set(plan, ids);
       assert.equal(new Set(ids).size, ids.length);
       assert.ok(ids.includes("gpt-image-2"));
       assert.ok(ids.includes("gpt-6-luna"));
       assert.equal(ids.includes("gpt-6.1-sol"), plan !== "free");
       const sdk = await session.createSDK({ maxRetries: 0 });
-      assert.ok(sdk.ok);
       const beforeModels = calls;
       assert.deepEqual(
-        (await sdk.value.models.list()).data.map((model) => model.id),
+        (await sdk.models.list()).data.map((model) => model.id),
         ids,
       );
       assert.equal(calls, beforeModels);

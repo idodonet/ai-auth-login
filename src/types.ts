@@ -31,6 +31,26 @@ export interface SessionOptions {
   fetch?: typeof globalThis.fetch;
   /** Durable completed conversation/reasoning replay is enabled by default. */
   replay?: ReplayOptions | false;
+  /**
+   * Antigravity guardrails that keep one credential shaped like a real IDE:
+   * cap in-flight generation requests and hold requests locally while every
+   * reported quota window is exhausted instead of hammering upstream.
+   */
+  antigravity?: {
+    /** Maximum concurrent Antigravity generation requests. Default 2. */
+    maxConcurrent?: number;
+    /**
+     * Check the account's quota windows before each Antigravity generation and
+     * answer 429 locally when every reported window is exhausted. Default true.
+     */
+    quotaGuard?: boolean;
+    /**
+     * Cross-process lock so several processes sharing one Antigravity credential
+     * serialize instead of opening parallel sessions. Default true; pass false
+     * to disable or an object to tune timeouts.
+     */
+    lock?: boolean | { timeoutMs?: number; staleMs?: number; pollMs?: number };
+  };
 }
 export type SDKOptions = Omit<
   ClientOptions,
@@ -62,6 +82,8 @@ export interface ProviderError {
   retryable: boolean;
   /** HTTP status when an upstream HTTP request failed. */
   status?: number;
+  /** Upstream Retry-After hint in seconds, when the server sent one. */
+  retryAfterSeconds?: number;
 }
 export type Result<T> = { ok: true; value: T } | { ok: false; error: ProviderError };
 export type AuthStatus =
@@ -78,7 +100,7 @@ export type AuthSession =
       readonly kind: "callback";
       readonly url: string;
       readonly expiresAt: string;
-      complete(callbackURL: string): Promise<Result<void>>;
+      complete(callbackURL: string): Promise<void>;
       cancel(): void;
     }
   | {
@@ -86,7 +108,7 @@ export type AuthSession =
       readonly url: string;
       readonly userCode: string | null;
       readonly expiresAt: string;
-      wait(): Promise<Result<void>>;
+      wait(): Promise<void>;
       cancel(): void;
     };
 export interface Account {

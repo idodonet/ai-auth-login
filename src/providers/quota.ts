@@ -1,5 +1,5 @@
 import { fail, ok } from "../result.js";
-import { discardResponse } from "../http.js";
+import { discardResponse, retryAfterSeconds } from "../http.js";
 import { ownResponse } from "../transport.js";
 import type { Quota, QuotaWindow, Result } from "../types.js";
 import type { ProviderContext } from "./contract.js";
@@ -88,7 +88,7 @@ export async function quotaJSON(
       }
       response = ownResponse(fetched, () => {}, signal);
       if (!response.ok) {
-        await discardResponse(response);
+        void discardResponse(response);
         const error = fail(
           response.status === 401 || response.status === 403
             ? "auth-required"
@@ -98,7 +98,11 @@ export async function quotaJSON(
           `Quota request failed (${response.status}).`,
           response.status === 429 || response.status >= 500,
         );
-        if (!error.ok) error.error.status = response.status;
+        if (!error.ok) {
+          error.error.status = response.status;
+          const retryAfter = retryAfterSeconds(response.headers);
+          if (retryAfter !== undefined) error.error.retryAfterSeconds = retryAfter;
+        }
         return error;
       }
       let value: unknown;

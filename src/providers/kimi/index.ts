@@ -2,7 +2,7 @@ import { executeAnthropic } from "../../protocols/anthropic.js";
 import { randomUUID } from "node:crypto";
 import { hostname } from "node:os";
 import { packageVersion } from "../../version.js";
-import { discardResponse } from "../../http.js";
+import { discardResponse, rateLimitFailure } from "../../http.js";
 import { createDeviceSession } from "../../auth/device.js";
 import { ok, fail } from "../../result.js";
 import { protocolError, requestBody } from "../../protocols/openai.js";
@@ -284,6 +284,8 @@ function adapter(provider: "kimi" | "kimi-ai"): ProviderAdapter {
           deviceID,
           context,
         );
+        if (res.status === 429)
+          return rateLimitFailure(res, "Kimi token refresh was rate limited.");
         if (res.status === 401 || res.status === 403) {
           await discardResponse(res);
           return fail("auth-required", "Sign in to Kimi again.");

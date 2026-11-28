@@ -47,8 +47,7 @@ test("Claude native Responses retains safe text continuation after upstream trun
   });
   try {
     const ready = await owner.createSDK({ timeout: 4000, maxRetries: 0, streamRetries: 1 });
-    assert.ok(ready.ok);
-    const final = await ready.value.responses
+    const final = await ready.responses
       .stream({ model: "claude-sonnet-4-6", input: "hi" })
       .finalResponse();
     assert.equal(final.output_text, "Hello");
@@ -78,8 +77,7 @@ test("new native Responses routing rejects non-object payloads before dispatch",
     });
     try {
       const ready = await owner.createSDK({ maxRetries: 0 });
-      assert.ok(ready.ok);
-      await assert.rejects(ready.value.post("/responses", { body: [] }), { status: 400 });
+      await assert.rejects(ready.post("/responses", { body: [] }), { status: 400 });
       assert.equal(calls, 0);
     } finally {
       await owner.close();
@@ -180,8 +178,7 @@ test("latest upstream: Kimi compaction and Vertex OpenAPI SDK routes", async () 
       });
       try {
         const ready = await s.createSDK({ timeout: 3000, maxRetries: 0, streamRetries: 0 });
-        assert.ok(ready.ok, ready.ok ? undefined : JSON.stringify(ready.error));
-        let out: any = await ready.value.responses.create({
+        let out: any = await ready.responses.create({
           model: "kimi-k2.8",
           input: [{ role: "user", content: "history" }, { type: "compaction_trigger" }],
           stream,
@@ -248,7 +245,6 @@ test("latest upstream: Kimi compaction and Vertex OpenAPI SDK routes", async () 
       });
       try {
         const ready = await s.createSDK({ timeout: 3000, maxRetries: 0, streamRetries: 0 });
-        assert.ok(ready.ok, ready.ok ? undefined : JSON.stringify(ready.error));
         const input: any = {
           model: "publishers/meta/models/llama-4",
           stream,
@@ -257,8 +253,8 @@ test("latest upstream: Kimi compaction and Vertex OpenAPI SDK routes", async () 
             : { input: "hi" }),
         };
         const out: any = await (endpoint === "chat"
-          ? ready.value.chat.completions.create(input)
-          : ready.value.responses.create(input));
+          ? ready.chat.completions.create(input)
+          : ready.responses.create(input));
         if (stream)
           for await (const e of out) {
           }
@@ -343,8 +339,7 @@ test("latest upstream: Claude Responses terminal stop reasons without HTTP EOF",
           maxRetries: 0,
           streamRetries: 3,
         });
-        assert.ok(ready.ok);
-        const sdk = ready.value;
+        const sdk = ready;
         let out: any = await sdk.responses.create({
           model: "claude-sonnet-4-6",
           input: "hi",

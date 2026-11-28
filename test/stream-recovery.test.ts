@@ -47,8 +47,7 @@ function session(provider: Provider, fetch: typeof globalThis.fetch) {
 }
 async function client(owner: ProviderSession, options = {}) {
   const result = await owner.createSDK(options);
-  assert.ok(result.ok, result.ok ? undefined : result.error.message);
-  return result.value;
+  return result;
 }
 
 for (const provider of [
@@ -153,7 +152,7 @@ test("built-in stream retry budget is bounded, and zero disables it", async () =
       }
       assert.equal(calls, (retries ?? 3) + 1);
       assert.equal(text, "partial".repeat((retries ?? 3) + 1));
-      if (retries) assert.equal((await owner.createSDK({ streamRetries: -1 })).ok, false);
+      if (retries) await assert.rejects(owner.createSDK({ streamRetries: -1 }));
     } finally {
       await owner.close();
     }
@@ -442,6 +441,38 @@ test("an explicit OpenAI DONE marker is completion without a finish_reason", asy
       text += part.choices[0]?.delta.content ?? "";
     assert.equal(text, "done");
     assert.equal(calls, 1);
+  } finally {
+    await owner.close();
+  }
+});
+
+test("a rate-limited stream continuation preserves the wait hint and ends recovery", async () => {
+  let calls = 0;
+  const owner = session("openai-compatibility", async () => {
+    if (++calls === 1) return sse([chunk("partial")]);
+    return new Response(new ReadableStream(), {
+      status: 429,
+      headers: { "retry-after": "120" },
+    });
+  });
+  try {
+    const sdk = await client(owner);
+    await assert.rejects(
+      async () => {
+        for await (const _ of await sdk.chat.completions.create(input)) {
+          /* drain */
+        }
+      },
+      (error: unknown) =>
+        error instanceof Error &&
+        "status" in error &&
+        error.status === 429 &&
+        "headers" in error &&
+        error.headers instanceof Headers &&
+        error.headers.get("retry-after") === "120" &&
+        error.message.includes("Stream continuation was rate limited"),
+    );
+    assert.equal(calls, 2);
   } finally {
     await owner.close();
   }

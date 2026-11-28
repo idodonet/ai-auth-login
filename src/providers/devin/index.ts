@@ -7,6 +7,7 @@ import type { Result, ErrorCode } from "../../types.js";
 import { encodeSSE, streamSSE } from "../../protocols/sse.js";
 import { protocolError, rejectFields } from "../../protocols/openai.js";
 import { executeResponses } from "../../protocols/responses.js";
+import { rateLimitFailure } from "../../http.js";
 
 const fail = <T>(code: ErrorCode, message: string, retryable = false): Result<T> => ({
   ok: false,
@@ -177,6 +178,8 @@ async function status(state: CredentialState, context: ProviderContext) {
       },
     );
     if (!response.ok) {
+      if (response.status === 429)
+        return rateLimitFailure(response, "Devin status request was rate limited.");
       await response.body?.cancel().catch(() => {});
       return fail<ReturnType<typeof parseUserStatus>>(
         response.status === 401 || response.status === 403 ? "auth-required" : "provider-error",

@@ -35,9 +35,8 @@ for (const provider of ["codex", "xai"] as const) {
     });
     try {
       const ready = await session.createSDK({ timeout: 4000, maxRetries: 0, streamRetries: 1 });
-      assert.ok(ready.ok);
       await assert.rejects(async () => {
-        for await (const _ of await ready.value.responses.create({
+        for await (const _ of await ready.responses.create({
           model: "fixture",
           input: "hi",
           stream: true,
@@ -72,11 +71,9 @@ for (const provider of ["codex", "xai"] as const) {
         });
         try {
           const ready = await session.createSDK({ timeout: 3000, maxRetries: 0 });
-          assert.ok(ready.ok);
-          await assert.rejects(
-            ready.value.responses.create({ model: "fixture", input: "hi", stream }),
-            { status: 502 },
-          );
+          await assert.rejects(ready.responses.create({ model: "fixture", input: "hi", stream }), {
+            status: 502,
+          });
           assert.equal(calls, 1);
         } finally {
           await session.close();

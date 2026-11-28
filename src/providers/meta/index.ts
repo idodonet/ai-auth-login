@@ -1,5 +1,5 @@
 import { estimateTokens } from "../../protocols/tokens.js";
-import { discardResponse } from "../../http.js";
+import { discardResponse, rateLimitFailure } from "../../http.js";
 import { createDeviceSession } from "../../auth/device.js";
 import { ok, fail } from "../../result.js";
 import type { CredentialState, ProviderAdapter, ProviderContext } from "../contract.js";
@@ -61,6 +61,8 @@ async function mint(
     body: JSON.stringify({ dca_token: token }),
   });
   if (!response.ok) {
+    if (response.status === 429)
+      return rateLimitFailure(response, "Meta key minting was rate limited.");
     await discardResponse(response);
     return fail(
       response.status === 401 || response.status === 403 ? "auth-required" : "provider-error",
