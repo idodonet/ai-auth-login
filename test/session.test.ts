@@ -126,6 +126,33 @@ test("SDK models use adapter discovery; supplied fetch, auth ownership and SDK g
   await session.close();
 });
 
+test("a generation is limited by the SDK timeout, not by the ten-minute default", async (t) => {
+  const tenMinutes = new AbortController();
+  const realTimeout = AbortSignal.timeout.bind(AbortSignal);
+  t.mock.method(AbortSignal, "timeout", (milliseconds: number) =>
+    milliseconds === 600_000 ? tenMinutes.signal : realTimeout(milliseconds),
+  );
+  const session = new ProviderSession({ state: encodeState(state()), fetch: authFetch });
+  let aborted: boolean | undefined;
+  const made = await session.createSDK({
+    timeout: 900_000,
+    maxRetries: 0,
+    fetch: async (input, init) => {
+      const request = new Request(input, init);
+      if (!new URL(request.url).pathname.endsWith("/responses")) return authFetch(request);
+      tenMinutes.abort();
+      aborted = request.signal.aborted;
+      return new Response(
+        'data: {"type":"response.completed","response":{"id":"resp_1","object":"response","output":[]}}\n\n',
+        { headers: { "content-type": "text/event-stream" } },
+      );
+    },
+  });
+  await made.responses.create({ model: "test-model", input: "hello" });
+  assert.equal(aborted, false);
+  await session.close();
+});
+
 test(
   "401 rotates OAuth credentials once without waiting for discarded response cleanup",
   { timeout: 3000 },

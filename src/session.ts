@@ -1078,7 +1078,8 @@ export class ProviderSession {
       }
       let state = structuredClone(this.state);
       const adapter = this.getAdapter(state.provider)!;
-      const operation = this.context(network, request.signal);
+      // request.signal already carries the SDK timeout; a second fixed limit would cut long generations.
+      const operation = this.context(network, request.signal, null);
       try {
         // Quota display and model listing stay ungated; only generation flows
         // through the Antigravity concurrency and quota guardrails.
